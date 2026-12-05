@@ -1,0 +1,777 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Studio Essencia - ingestão diária via Lambda e transformação Bronze -> Silver -> Gold com Glue."
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: essencia-lake
+    MinLength: 3
+    MaxLength: 14
+    AllowedPattern: "^[a-z][a-z0-9-]*[a-z0-9]$"
+
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  DataLakeStackName:
+    Type: String
+    Default: studio-datalake
+    Description: "Stack criada com infra/04-datalake.yml."
+
+  NetworkStackName:
+    Type: String
+    Default: studio-network
+    Description: "Stack de rede criada no 01-network; fornece sub-redes privadas e o security group do MySQL."
+
+  SpringApiBaseUrl:
+    Type: String
+    MinLength: 8
+    AllowedPattern: "^https?://[^ ]+$"
+    Description: "URL base acessível publicamente da API Spring, sem /analise/agendamentos."
+
+  SpringApiTokenSecretArn:
+    Type: String
+    Default: ""
+    Description: "Opcional. SecretString com o token Bearer da API; pode ser texto puro ou JSON com token/access_token."
+
+  DatabaseSecretArn:
+    Type: String
+    Description: "ARN do segredo Secrets Manager com JSON contendo username e password do MySQL."
+
+  DatabaseHost:
+    Type: String
+    Default: 10.20.11.20
+    AllowedPattern: "^(([0-9]{1,3}\\.){3}[0-9]{1,3})$"
+    Description: "IP privado do MySQL existente."
+
+  DatabasePort:
+    Type: Number
+    Default: 3306
+    MinValue: 1
+    MaxValue: 65535
+
+  DatabaseName:
+    Type: String
+    Default: studioessencia
+
+  Latitude:
+    Type: Number
+    Default: -23.55
+    MinValue: -90
+    MaxValue: 90
+
+  Longitude:
+    Type: Number
+    Default: -46.63
+    MinValue: -180
+    MaxValue: 180
+
+  ScheduleState:
+    Type: String
+    Default: ENABLED
+    AllowedValues:
+      - ENABLED
+      - DISABLED
+
+  DashboardSchemaS3Uri:
+    Type: String
+    Default: ""
+    Description: "Opcional. URI s3://bucket/key do schema no bucket de artefatos ETL, com $id studio-many/dashboard-data/1.0.0; sem ela, a etapa dashboard->Gold é ignorada."
+
+  ArtifactVersion:
+    Type: String
+    AllowedPattern: "^[a-zA-Z0-9-]{1,32}$"
+    Description: "Versão/prefixo dos artefatos publicados no bucket ETL."
+
+Conditions:
+  HasSpringApiTokenSecret: !Not
+    - !Equals
+      - !Ref SpringApiTokenSecretArn
+      - ""
+
+Resources:
+  EtlLambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "Acesso de saída da Lambda SQL para MySQL, S3 e Secrets Manager."
+      VpcId:
+        Fn::ImportValue:
+          Fn::Sub: "${NetworkStackName}-VpcId"
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: !Ref DatabasePort
+          ToPort: !Ref DatabasePort
+          CidrIp: !Sub "${DatabaseHost}/32"
+          Description: "Conexão somente ao MySQL configurado."
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: "HTTPS de saída para Secrets Manager e S3 via NAT."
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-etl-lambda-sg"
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  LambdaToMySqlIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId:
+        Fn::ImportValue:
+          Fn::Sub: "${NetworkStackName}-DatabaseSecurityGroupId"
+      IpProtocol: tcp
+      FromPort: !Ref DatabasePort
+      ToPort: !Ref DatabasePort
+      SourceSecurityGroupId: !Ref EtlLambdaSecurityGroup
+      Description: "Coletor ETL autorizado a consultar o MySQL."
+
+  LambdaToNatHttpsIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId:
+        Fn::ImportValue:
+          Fn::Sub: "${NetworkStackName}-GatewayNatSecurityGroupId"
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref EtlLambdaSecurityGroup
+      Description: "HTTPS de saída da Lambda SQL via NAT para S3 e Secrets Manager."
+
+  ApiCollectorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-${Environment}-api-collector"
+      RetentionInDays: 14
+
+  MysqlCollectorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-${Environment}-mysql-collector"
+      RetentionInDays: 14
+
+  ApiCollectorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WriteApiRawDataAndLogs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-${Environment}-api-collector:*"
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource:
+                  Fn::Sub:
+                    - "${BronzeBucketArn}/*"
+                    - BronzeBucketArn:
+                        Fn::ImportValue:
+                          Fn::Sub: "${DataLakeStackName}-BronzeBucketArn"
+        - !If
+          - HasSpringApiTokenSecret
+          - PolicyName: ReadSpringApiToken
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref SpringApiTokenSecretArn
+          - !Ref "AWS::NoValue"
+
+  MysqlCollectorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CollectMySqlRawData
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-${Environment}-mysql-collector:*"
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource:
+                  Fn::Sub:
+                    - "${BronzeBucketArn}/*"
+                    - BronzeBucketArn:
+                        Fn::ImportValue:
+                          Fn::Sub: "${DataLakeStackName}-BronzeBucketArn"
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref DatabaseSecretArn
+              - Effect: Allow
+                Action:
+                  - ec2:CreateNetworkInterface
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeVpcs
+                  - ec2:DeleteNetworkInterface
+                  - ec2:AssignPrivateIpAddresses
+                  - ec2:UnassignPrivateIpAddresses
+                Resource: "*"
+
+  ApiCollector:
+    Type: AWS::Lambda::Function
+    DependsOn: ApiCollectorLogGroup
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Environment}-api-collector"
+      Description: "Coleta agendamentos e previsão meteorológica e grava o bruto na Bronze."
+      Runtime: python3.12
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt ApiCollectorRole.Arn
+      Architectures:
+        - x86_64
+      MemorySize: 512
+      Timeout: 120
+      Code:
+        S3Bucket:
+          Fn::ImportValue:
+            Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketName"
+        S3Key: !Sub "lambda/${ArtifactVersion}/api-collector.zip"
+      Environment:
+        Variables:
+          SPRING_API_BASE_URL: !Ref SpringApiBaseUrl
+          SPRING_API_TOKEN_SECRET_ARN: !Ref SpringApiTokenSecretArn
+          BRONZE_BUCKET:
+            Fn::ImportValue:
+              Fn::Sub: "${DataLakeStackName}-BronzeBucketName"
+          LATITUDE: !Sub "${Latitude}"
+          LONGITUDE: !Sub "${Longitude}"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  MysqlCollector:
+    Type: AWS::Lambda::Function
+    DependsOn: MysqlCollectorLogGroup
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Environment}-mysql-collector"
+      Description: "Extrai tabelas do MySQL privado e grava snapshots JSON na Bronze."
+      Runtime: python3.12
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt MysqlCollectorRole.Arn
+      Architectures:
+        - x86_64
+      MemorySize: 2048
+      Timeout: 900
+      Code:
+        S3Bucket:
+          Fn::ImportValue:
+            Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketName"
+        S3Key: !Sub "lambda/${ArtifactVersion}/mysql-collector.zip"
+      Environment:
+        Variables:
+          BRONZE_BUCKET:
+            Fn::ImportValue:
+              Fn::Sub: "${DataLakeStackName}-BronzeBucketName"
+          DB_HOST: !Ref DatabaseHost
+          DB_PORT: !Sub "${DatabasePort}"
+          DB_NAME: !Ref DatabaseName
+          DB_SECRET_ARN: !Ref DatabaseSecretArn
+          S3_PREFIX: sql-data
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref EtlLambdaSecurityGroup
+        SubnetIds:
+          - Fn::ImportValue:
+              Fn::Sub: "${NetworkStackName}-PrivateSubnet1Id"
+          - Fn::ImportValue:
+              Fn::Sub: "${NetworkStackName}-PrivateSubnet2Id"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  GlueServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ProcessDataLakeObjects
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - Fn::ImportValue:
+                      Fn::Sub: "${DataLakeStackName}-BronzeBucketArn"
+                  - Fn::ImportValue:
+                      Fn::Sub: "${DataLakeStackName}-SilverBucketArn"
+                  - Fn::ImportValue:
+                      Fn::Sub: "${DataLakeStackName}-GoldBucketArn"
+                  - Fn::ImportValue:
+                      Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketArn"
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:AbortMultipartUpload
+                Resource:
+                  - Fn::Sub:
+                      - "${BronzeBucketArn}/*"
+                      - BronzeBucketArn:
+                          Fn::ImportValue:
+                            Fn::Sub: "${DataLakeStackName}-BronzeBucketArn"
+                  - Fn::Sub:
+                      - "${SilverBucketArn}/*"
+                      - SilverBucketArn:
+                          Fn::ImportValue:
+                            Fn::Sub: "${DataLakeStackName}-SilverBucketArn"
+                  - Fn::Sub:
+                      - "${GoldBucketArn}/*"
+                      - GoldBucketArn:
+                          Fn::ImportValue:
+                            Fn::Sub: "${DataLakeStackName}-GoldBucketArn"
+                  - Fn::Sub:
+                      - "${ArtifactsBucketArn}/*"
+                      - ArtifactsBucketArn:
+                          Fn::ImportValue:
+                            Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketArn"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*:*"
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: "*"
+
+  ApiBronzeToSilverJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-api-bronze-to-silver"
+      Description: "Valida e combina os JSONs da API e Open-Meteo na Silver."
+      Role: !GetAtt GlueServiceRole.Arn
+      GlueVersion: "3.0"
+      Command:
+        Name: pythonshell
+        PythonVersion: "3.9"
+        ScriptLocation:
+          Fn::Sub:
+            - "s3://${ArtifactsBucket}/glue/${ArtifactVersion}/api_bronze_to_silver.py"
+            - ArtifactsBucket:
+                Fn::ImportValue:
+                  Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketName"
+      DefaultArguments:
+        "--job-language": python
+        "--job-bookmark-option": job-bookmark-disable
+        "--enable-metrics": "true"
+        "--enable-continuous-cloudwatch-log": "true"
+        "--bronze-bucket":
+          Fn::ImportValue:
+            Fn::Sub: "${DataLakeStackName}-BronzeBucketName"
+        "--silver-bucket":
+          Fn::ImportValue:
+            Fn::Sub: "${DataLakeStackName}-SilverBucketName"
+        "--TempDir":
+          Fn::Sub:
+            - "s3://${ArtifactsBucket}/glue-temp/"
+            - ArtifactsBucket:
+                Fn::ImportValue:
+                  Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketName"
+      MaxCapacity: 0.0625
+      MaxRetries: 1
+      Timeout: 30
+      ExecutionProperty:
+        MaxConcurrentRuns: 1
+
+  SqlApiToSilverJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-sql-api-to-silver"
+      Description: "Combina snapshots SQL da Bronze e dados de agendamentos da Silver."
+      Role: !GetAtt GlueServiceRole.Arn
+      GlueVersion: "3.0"
+      Command:
+        Name: pythonshell
+        PythonVersion: "3.9"
+        ScriptLocation:
+          Fn::Sub:
+            - "s3://${ArtifactsBucket}/glue/${ArtifactVersion}/sql_api_to_silver.py"
+            - ArtifactsBucket:
+                Fn::ImportValue:
+                  Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketName"
+      DefaultArguments:
+        "--job-language": python
+        "--job-bookmark-option": job-bookmark-disable
+        "--enable-metrics": "true"
+        "--enable-continuous-cloudwatch-log": "true"
+        "--bronze-bucket":
+          Fn::ImportValue:
+            Fn::Sub: "${DataLakeStackName}-BronzeBucketName"
+        "--silver-bucket":
+          Fn::ImportValue:
+            Fn::Sub: "${DataLakeStackName}-SilverBucketName"
+        "--sql-prefix": sql-data
+        "--weather-prefix": dados-no-show/
+        "--TempDir":
+          Fn::Sub:
+            - "s3://${ArtifactsBucket}/glue-temp/"
+            - ArtifactsBucket:
+                Fn::ImportValue:
+                  Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketName"
+      MaxCapacity: 0.0625
+      MaxRetries: 1
+      Timeout: 30
+      ExecutionProperty:
+        MaxConcurrentRuns: 1
+
+  NoShowSilverToGoldJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-no-show-silver-to-gold"
+      Description: "Filtra registros inválidos, remove duplicados e calcula o risco de falta."
+      Role: !GetAtt GlueServiceRole.Arn
+      GlueVersion: "3.0"
+      Command:
+        Name: pythonshell
+        PythonVersion: "3.9"
+        ScriptLocation:
+          Fn::Sub:
+            - "s3://${ArtifactsBucket}/glue/${ArtifactVersion}/no_show_silver_to_gold.py"
+            - ArtifactsBucket:
+                Fn::ImportValue:
+                  Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketName"
+      DefaultArguments:
+        "--job-language": python
+        "--job-bookmark-option": job-bookmark-disable
+        "--enable-metrics": "true"
+        "--enable-continuous-cloudwatch-log": "true"
+        "--silver-bucket":
+          Fn::ImportValue:
+            Fn::Sub: "${DataLakeStackName}-SilverBucketName"
+        "--gold-bucket":
+          Fn::ImportValue:
+            Fn::Sub: "${DataLakeStackName}-GoldBucketName"
+        "--TempDir":
+          Fn::Sub:
+            - "s3://${ArtifactsBucket}/glue-temp/"
+            - ArtifactsBucket:
+                Fn::ImportValue:
+                  Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketName"
+      MaxCapacity: 0.0625
+      MaxRetries: 1
+      Timeout: 30
+      ExecutionProperty:
+        MaxConcurrentRuns: 1
+
+  DashboardSilverToGoldJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-dashboard-silver-to-gold"
+      Description: "Gera o dashboard Gold a partir do snapshot Silver e de um JSON Schema."
+      Role: !GetAtt GlueServiceRole.Arn
+      GlueVersion: "3.0"
+      Command:
+        Name: pythonshell
+        PythonVersion: "3.9"
+        ScriptLocation:
+          Fn::Sub:
+            - "s3://${ArtifactsBucket}/glue/${ArtifactVersion}/dashboard_silver_to_gold.py"
+            - ArtifactsBucket:
+                Fn::ImportValue:
+                  Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketName"
+      DefaultArguments:
+        "--job-language": python
+        "--job-bookmark-option": job-bookmark-disable
+        "--enable-metrics": "true"
+        "--enable-continuous-cloudwatch-log": "true"
+        "--silver-bucket":
+          Fn::ImportValue:
+            Fn::Sub: "${DataLakeStackName}-SilverBucketName"
+        "--gold-bucket":
+          Fn::ImportValue:
+            Fn::Sub: "${DataLakeStackName}-GoldBucketName"
+        "--extra-py-files":
+          Fn::Sub:
+            - "s3://${ArtifactsBucket}/glue/${ArtifactVersion}/no_show_silver_to_gold.py"
+            - ArtifactsBucket:
+                Fn::ImportValue:
+                  Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketName"
+        "--TempDir":
+          Fn::Sub:
+            - "s3://${ArtifactsBucket}/glue-temp/"
+            - ArtifactsBucket:
+                Fn::ImportValue:
+                  Fn::Sub: "${DataLakeStackName}-EtlArtifactsBucketName"
+      MaxCapacity: 0.0625
+      MaxRetries: 1
+      Timeout: 60
+      ExecutionProperty:
+        MaxConcurrentRuns: 1
+
+  EtlStateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RunCollectorsAndGlueJobs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !GetAtt ApiCollector.Arn
+                  - !GetAtt MysqlCollector.Arn
+              - Effect: Allow
+                Action:
+                  - glue:StartJobRun
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/${ApiBronzeToSilverJob}"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/${SqlApiToSilverJob}"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/${NoShowSilverToGoldJob}"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/${DashboardSilverToGoldJob}"
+              - Effect: Allow
+                Action:
+                  - glue:GetJobRun
+                  - glue:GetJobRuns
+                  - glue:BatchStopJobRun
+                Resource: "*"
+
+  EtlStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub "${ProjectName}-${Environment}-daily-etl"
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt EtlStateMachineRole.Arn
+      DefinitionSubstitutions:
+        ApiCollectorArn: !GetAtt ApiCollector.Arn
+        MysqlCollectorArn: !GetAtt MysqlCollector.Arn
+        ApiBronzeToSilverJobName: !Ref ApiBronzeToSilverJob
+        SqlApiToSilverJobName: !Ref SqlApiToSilverJob
+        NoShowSilverToGoldJobName: !Ref NoShowSilverToGoldJob
+        DashboardSilverToGoldJobName: !Ref DashboardSilverToGoldJob
+      DefinitionString: |
+        {
+          "StartAt": "CollectSources",
+          "TimeoutSeconds": 14400,
+          "States": {
+            "CollectSources": {
+              "Type": "Parallel",
+              "Branches": [
+                {
+                  "StartAt": "CollectApi",
+                  "States": {
+                    "CollectApi": {
+                      "Type": "Task",
+                      "Resource": "arn:aws:states:::lambda:invoke",
+                      "Parameters": {
+                        "FunctionName": "${ApiCollectorArn}",
+                        "Payload.$": "$"
+                      },
+                      "OutputPath": "$.Payload",
+                      "End": true
+                    }
+                  }
+                },
+                {
+                  "StartAt": "CollectMysql",
+                  "States": {
+                    "CollectMysql": {
+                      "Type": "Task",
+                      "Resource": "arn:aws:states:::lambda:invoke",
+                      "Parameters": {
+                        "FunctionName": "${MysqlCollectorArn}",
+                        "Payload.$": "$"
+                      },
+                      "OutputPath": "$.Payload",
+                      "End": true
+                    }
+                  }
+                }
+              ],
+              "ResultPath": "$.collectionResults",
+              "Next": "ApiBronzeToSilver"
+            },
+            "ApiBronzeToSilver": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::glue:startJobRun.sync",
+              "Parameters": {
+                "JobName": "${ApiBronzeToSilverJobName}"
+              },
+              "ResultPath": "$.apiSilverResult",
+              "Next": "SqlApiToSilver"
+            },
+            "SqlApiToSilver": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::glue:startJobRun.sync",
+              "Parameters": {
+                "JobName": "${SqlApiToSilverJobName}"
+              },
+              "ResultPath": "$.sqlSilverResult",
+              "Next": "GoldTransforms"
+            },
+            "GoldTransforms": {
+              "Type": "Parallel",
+              "Branches": [
+                {
+                  "StartAt": "NoShowSilverToGold",
+                  "States": {
+                    "NoShowSilverToGold": {
+                      "Type": "Task",
+                      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+                      "Parameters": {
+                        "JobName": "${NoShowSilverToGoldJobName}"
+                      },
+                      "End": true
+                    }
+                  }
+                },
+                {
+                  "StartAt": "DashboardSchemaConfigured",
+                  "States": {
+                    "DashboardSchemaConfigured": {
+                      "Type": "Choice",
+                      "Choices": [
+                        {
+                          "And": [
+                            {
+                              "Variable": "$.dashboardSchemaS3Uri",
+                              "IsPresent": true
+                            },
+                            {
+                              "Variable": "$.dashboardSchemaS3Uri",
+                              "StringMatches": "s3://*"
+                            }
+                          ],
+                          "Next": "DashboardSilverToGold"
+                        }
+                      ],
+                      "Default": "SkipDashboardGold"
+                    },
+                    "DashboardSilverToGold": {
+                      "Type": "Task",
+                      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+                      "Parameters": {
+                        "JobName": "${DashboardSilverToGoldJobName}",
+                        "Arguments": {
+                          "--schema-s3-uri.$": "$.dashboardSchemaS3Uri"
+                        }
+                      },
+                      "End": true
+                    },
+                    "SkipDashboardGold": {
+                      "Type": "Pass",
+                      "End": true
+                    }
+                  }
+                }
+              ],
+              "ResultPath": "$.goldResults",
+              "End": true
+            }
+          }
+        }
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartDailyEtl
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref EtlStateMachine
+
+  DailyEtlSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-daily-etl"
+      Description: "Executa a coleta e o pipeline ETL diariamente às 06:00 no horário de São Paulo."
+      State: !Ref ScheduleState
+      ScheduleExpression: "cron(0 6 * * ? *)"
+      ScheduleExpressionTimezone: America/Sao_Paulo
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Ref EtlStateMachine
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: !Sub '{"dashboardSchemaS3Uri":"${DashboardSchemaS3Uri}"}'
+
+Outputs:
+  ApiCollectorFunctionName:
+    Description: "Lambda de coleta da API e do Open-Meteo."
+    Value: !Ref ApiCollector
+
+  MysqlCollectorFunctionName:
+    Description: "Lambda de extração do MySQL privado."
+    Value: !Ref MysqlCollector
+
+  EtlStateMachineArn:
+    Description: "Step Functions que coordena coletas e jobs do Glue."
+    Value: !Ref EtlStateMachine
+
+  DailyScheduleName:
+    Description: "Agendamento diário às 06:00 America/Sao_Paulo."
+    Value: !Ref DailyEtlSchedule
+
+  GoldBucketName:
+    Description: "Bucket Gold criado pela stack do Data Lake."
+    Value:
+      Fn::ImportValue:
+        Fn::Sub: "${DataLakeStackName}-GoldBucketName"

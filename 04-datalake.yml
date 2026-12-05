@@ -1,0 +1,263 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Studio Essencia - Data Lake S3 Bronze, Silver e Gold, com bucket privado de artefatos para as ETLs."
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: essencia-lake
+    MinLength: 3
+    MaxLength: 14
+    AllowedPattern: "^[a-z][a-z0-9-]*[a-z0-9]$"
+    ConstraintDescription: "Use letras minusculas, numeros e hifens; comece com letra e termine com letra ou numero."
+    Description: "Prefixo dos buckets. O limite de tamanho garante nomes S3 validos."
+
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: "Ambiente associado aos buckets."
+
+Resources:
+  BronzeBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-${AWS::AccountId}-${AWS::Region}-bronze"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: DataLakeLayer
+          Value: bronze
+
+  BronzeBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref BronzeBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt BronzeBucket.Arn
+              - !Sub "${BronzeBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  SilverBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-${AWS::AccountId}-${AWS::Region}-silver"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: DataLakeLayer
+          Value: silver
+
+  SilverBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref SilverBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt SilverBucket.Arn
+              - !Sub "${SilverBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  GoldBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-${AWS::AccountId}-${AWS::Region}-gold"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: DataLakeLayer
+          Value: gold
+
+  GoldBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref GoldBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt GoldBucket.Arn
+              - !Sub "${GoldBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  EtlArtifactsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-${AWS::AccountId}-${AWS::Region}-etl"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: DataLakeLayer
+          Value: etl-artifacts
+
+  EtlArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref EtlArtifactsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt EtlArtifactsBucket.Arn
+              - !Sub "${EtlArtifactsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+Outputs:
+  BronzeBucketName:
+    Description: "Bucket de dados brutos (camada bronze)."
+    Value: !Ref BronzeBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-BronzeBucketName"
+
+  BronzeBucketArn:
+    Description: "ARN do bucket bronze."
+    Value: !GetAtt BronzeBucket.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-BronzeBucketArn"
+
+  SilverBucketName:
+    Description: "Bucket de dados processados."
+    Value: !Ref SilverBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-SilverBucketName"
+
+  SilverBucketArn:
+    Description: "ARN do bucket silver."
+    Value: !GetAtt SilverBucket.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-SilverBucketArn"
+
+  GoldBucketName:
+    Description: "Bucket de dados refinados, prontos para consumo."
+    Value: !Ref GoldBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-GoldBucketName"
+
+  GoldBucketArn:
+    Description: "ARN do bucket gold."
+    Value: !GetAtt GoldBucket.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-GoldBucketArn"
+
+  EtlArtifactsBucketName:
+    Description: "Bucket privado com pacotes Lambda e scripts do Glue."
+    Value: !Ref EtlArtifactsBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-EtlArtifactsBucketName"
+
+  EtlArtifactsBucketArn:
+    Description: "ARN do bucket de artefatos do ETL."
+    Value: !GetAtt EtlArtifactsBucket.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-EtlArtifactsBucketArn"

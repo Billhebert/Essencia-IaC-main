@@ -10,6 +10,14 @@ Parameters:
     AllowedPattern: "^[a-zA-Z][-a-zA-Z0-9]*$"
     Description: "Nome da stack criada com 01-network.yml."
 
+  GatewayStackName:
+    Type: String
+    Default: studio-gateway
+    MinLength: 1
+    MaxLength: 128
+    AllowedPattern: "^[a-zA-Z][-a-zA-Z0-9]*$"
+    Description: "Nome da stack criada com 02-gateway.yml. De onde vem o EIP importado."
+
   ProjectName:
     Type: String
     Default: studio-essencia
@@ -24,14 +32,6 @@ Parameters:
       - dev
       - staging
       - prod
-
-  GatewayStackName:
-    Type: String
-    Default: studio-gateway
-    MinLength: 1
-    MaxLength: 128
-    AllowedPattern: "^[a-zA-Z][-a-zA-Z0-9]*$"
-    Description: "Nome da stack criada com 02-gateway.yml. De onde vem o EIP importado."
 
   KeyName:
     Type: String
@@ -50,8 +50,8 @@ Parameters:
 
   DataInstanceType:
     Type: String
-    Default: t3.medium
-    Description: "Tipo dos nos dedicados de MySQL e RabbitMQ. t3.medium mantem 2 vCPU e dobra a RAM para 4 GiB, necessaria para hospedar o Redis junto com o RabbitMQ."
+    Default: t3.small
+    Description: "Tipo dos nos dedicados de MySQL e RabbitMQ."
 
   WorkerCount:
     Type: Number
@@ -76,10 +76,10 @@ Parameters:
 
   DataVolumeSize:
     Type: Number
-    Default: 20
+    Default: 8
     MinValue: 8
     MaxValue: 200
-    Description: "Disco EBS de dados do MySQL e do RabbitMQ, em GiB. 20 acomoda /data/mysql, /data/rabbitmq e /data/redis (AOF do cache)."
+    Description: "Disco EBS de dados do MySQL e do RabbitMQ, em GiB. O minimo de 8 atende ao laboratorio."
 
   Manager1PrivateIp:
     Type: String
@@ -178,7 +178,7 @@ Resources:
                   if apt-get update -y; then
                     return 0
                   fi
-                  echo "Aguardando NAT/apt ($attempt/120)..."
+                  echo "Aguardando apt $attempt/120"
                   sleep 10
                 done
                 return 1
@@ -189,7 +189,7 @@ Resources:
                   if apt-get install -y "$@"; then
                     return 0
                   fi
-                  echo "Tentando instalar pacotes ($attempt/30)..."
+                  echo "Retry apt $attempt/30"
                   sleep 10
                 done
                 return 1
@@ -220,12 +220,12 @@ Resources:
                     if [ -n "$DATA_DEVICE" ]; then
                       break
                     fi
-                    echo "Aguardando volume EBS de dados ($attempt/120)..."
+                    echo "Aguardando EBS $attempt/120"
                     sleep 5
                   done
                 fi
                 if [ -z "$DATA_DEVICE" ]; then
-                  echo "Volume EBS de dados nao encontrado"
+                  echo "Volume EBS ausente"
                   exit 1
                 fi
                 if blkid "$DATA_DEVICE" >/dev/null 2>&1; then
@@ -236,8 +236,8 @@ Resources:
                 mkdir -p /data
                 mountpoint -q /data || mount "$DATA_DEVICE" /data
                 grep -q 'LABEL=studio-data' /etc/fstab || echo 'LABEL=studio-data /data ext4 defaults,nofail 0 2' >> /etc/fstab
-                install -d -m 0770 /data/mysql /data/rabbitmq /data/redis
-                chown -R 999:999 /data/mysql /data/rabbitmq /data/redis || true
+                install -d -m 0770 /data/mysql /data/rabbitmq
+                chown -R 999:999 /data/mysql /data/rabbitmq || true
               }
 
               apt_update
@@ -248,11 +248,11 @@ Resources:
                 if IMDS_TOKEN=$(curl -fsS -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600"); then
                   break
                 fi
-                echo "Aguardando IMDS ($attempt/30)..."
+                echo "Aguardando IMDS $attempt/30"
                 sleep 2
               done
               if [ -z "$IMDS_TOKEN" ]; then
-                echo "IMDS indisponivel"
+                echo "IMDS ausente"
                 exit 1
               fi
               INSTANCE_ID=$(curl -fsS -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
@@ -262,11 +262,11 @@ Resources:
                 if [ -n "$ROLE" ]; then
                   break
                 fi
-                echo "Aguardando tag Role no IMDS ($attempt/60)..."
+                echo "Aguardando Role $attempt/60"
                 sleep 5
               done
               if [ -z "$ROLE" ]; then
-                echo "Tag Role ausente; habilite InstanceMetadataTags"
+                echo "Role tag ausente"
                 exit 1
               fi
 
@@ -278,7 +278,7 @@ Resources:
                 mysql) HOSTNAME=mysql-data ;;
                 rabbitmq) HOSTNAME=rabbitmq-data ;;
                 *)
-                  echo "Role invalido ou ausente: $ROLE"
+                echo "Role invalido: $ROLE"
                   exit 1
                   ;;
               esac
@@ -296,11 +296,11 @@ Resources:
                     break
                   fi
                 fi
-                echo "Tentando instalar Docker ($attempt/30)..."
+                echo "Retry Docker $attempt/30"
                 sleep 10
               done
               if [ "$DOCKER_OK" != "true" ]; then
-                echo "Falha ao instalar Docker"
+                echo "Docker falhou"
                 exit 1
               fi
               usermod -aG docker ubuntu || true
@@ -318,7 +318,7 @@ Resources:
 
                 cat >/etc/systemd/system/swarm-token.service <<'UNIT'
               [Unit]
-              Description=Studio Essencia - token interno do Docker Swarm
+              Description=Swarm token service
               After=network-online.target docker.service
               Wants=network-online.target
 
@@ -367,7 +367,7 @@ Resources:
 
                 cat >/etc/systemd/system/swarm-labeler.service <<'UNIT'
               [Unit]
-              Description=Studio Essencia - rotulador automatico dos nos
+              Description=Swarm node labeler
               After=network-online.target docker.service
               Wants=network-online.target
 
@@ -429,7 +429,7 @@ Resources:
                       return 0
                     fi
                   done
-                  echo "Aguardando token de worker ($attempt/180)..."
+                  echo "Aguardando token worker $attempt/180"
                   sleep 5
                 done
                 return 1
@@ -437,7 +437,7 @@ Resources:
 
               join_as_worker() {
                 WORKER_TOKEN=$(get_worker_token) || {
-                  echo "Nao foi possivel obter o worker token"
+                  echo "Token worker indisponivel"
                   exit 1
                 }
 
@@ -450,7 +450,7 @@ Resources:
                       return 0
                     fi
                   done
-                  echo "Tentando entrar no Swarm ($attempt/60)..."
+                  echo "Retry Swarm $attempt/60"
                   sleep 5
                 done
                 return 1
@@ -482,11 +482,11 @@ Resources:
                       MANAGER_TOKEN=$(cat /tmp/manager-token)
                       break
                     fi
-                    echo "Aguardando token de manager ($attempt/180)..."
+                    echo "Aguardando token manager $attempt/180"
                     sleep 5
                   done
                   if [ -z "$MANAGER_TOKEN" ]; then
-                    echo "Nao foi possivel obter o manager token"
+                    echo "Token manager indisponivel"
                     exit 1
                   fi
 
@@ -497,11 +497,11 @@ Resources:
                         JOINED=true
                         break
                       fi
-                      echo "Tentando entrar como manager ($attempt/60)..."
+                      echo "Retry manager $attempt/60"
                       sleep 5
                     done
                     if [ "$JOINED" != "true" ]; then
-                      echo "Falha ao entrar como manager"
+                      echo "Falha join manager"
                       exit 1
                     fi
                   fi
@@ -513,13 +513,13 @@ Resources:
                   ;;
               esac
 
-              echo "Bootstrap concluido: role=$ROLE hostname=$HOSTNAME"
+              echo "Bootstrap: $ROLE/$HOSTNAME"
             - Manager1PrivateIp: !Ref Manager1PrivateIp
               Manager2PrivateIp: !Ref Manager2PrivateIp
               Manager3PrivateIp: !Ref Manager3PrivateIp
               PublicHost: !ImportValue
                 Fn::Sub: "${GatewayStackName}-PublicIp"
-              AppPayload: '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'
+              AppPayload: 'XQAAAAT//////////wARiEJGPfQYaqZnr3qhSaraKPZifZoRtUv7+yIz14nU4P33KPoYEDMhgNQ+oZfW2te/dbo/WVNf4Sntco60kicmSHM1GEbUW8rnbnzhcMLLcj+9xBleJobsp9r+pz93sEXAZVeiy1tLko0oPZxQBUCOztAUUZdF+X1+JnqNyNOdejJJw0q87RoZ5tRrRsHJBeXLUZXpsF2ZOqBA039q8t0Xzs2Zq2MtMYyn+dS3ZPUYIvTEH1PtBJb2Q3DlyqTTsUvXGEsLEDeJWYEdJucDpeqpKl8AKoTybtVBQ2KhlIc7/pRKnO7H/P3xPImToAA0NHfc+FEz/M7k10Km4E1iYWKFTPqGvCSTDPjzvaVq6SSlS5UQuWJ9SkM7tEg/egpvLCKHLFFAIZDgEfozQrYh3GmidWqzYBiwoUizKbT3HGU0DxgXYv324bQgOorSYCmJyRr9U7oWmSzZwE01cPWMSiXG0YVTzVA3sRmExAZ/mUyKSbpmUHOiRZoRBxG2ctnI0IPhysb0Wln2EcSwACoIVdAxaQcsHiqmgnbrv8360gW1qQnHKbdhbVGIRHYrkyvNQy2E2r/u6Xw4tPWfwpIj48Tphj2+FYmVXlmj6NngUDI148HErMkwdBq9tJ6ydTuhkf9JZl0r+X5TQFSsw2T07lEg6EA9K/rczhLHdNAKlE/kMgHm5IXl/M1oQC2ALkXPDjvJgI+s553JTT38IlIfYpQSGntOrLlNtaGSJrK5itIk4ONzwXpCwlCPPLhydbLS/wkrmd+Moy7zDSjERub3xjhY0QMS04TnR1ghtd/QUMyghju/Of0dxH9zIhihSoMhCHAksieq67hLaRi4rLMNUFpRVELPI8yC9EBi6Oi9xlpRyN9OjJUkg9xBXnhMwe8I0IfyHbb3vwboqVM0sUWOGfnOK1eJEeRC/WZbD2ugZLhHYgoEIdGXEmxmMWVePX1w7P12xSByj+XFC6Y479xHKiJ2zxk1xjvzBxIKvPHVICm3rEy8i5/2vVt7Dz4utVrmN9Dg+J/BUsTYEjuH6bC5MgdnK/2VJWQXwm1kW0QmqMfvZC0CYz/YD4qw7ZHNqDCNR2Q7wFOtmkMWyYhpQEIbWuCEi7N4adBC9aL1Q5PBOYXBVrmtGuTpDzwFseQcsJR06+AiXab6Y5tZLdEMIFlY6F7nspTPjbxoA0GoyA1BSIUJCrTTxu+sMhLSBQH/csplz9jxkl3KvQ1NxVGeP43l4ZGvGx+ZCbYYTF+FIG9NT/xZ2X/x/qn+/CvF9Vjh2dA+g3wDqn7JIJU4kdaqI4HDHuNdrGGPKIQijP6op5EJn5LqnY5zktrvIoLSDStoM0OCoHzJPearBTe6/vSJq/SJx0lcXg2SQzI9adTtRnqe+zYRhpeM1eooC48bf7Bg0AwkNHs9jZj5C3UvU/nNmojCxZBUrsYT0EmU2qSw0+QXvOSdXlsu1zaO9Swg1F+KlvNR5G7uKwgCjUerg8GijXjrQPaQbQ/azLW6GoZ9N5eP8c/dShm07/gffb/ib9+sh5IDK2eu7PXgO/CEiYOq3/1d/+kUCpCcIyd3ycWIbbVfYv0gKepXyIjGQBknK4Q3bZKklX9xMXBVDNQkY6uCpYewNC6Sr6yLK/2wmmHTeEgg4kLnAnYWdmlQ4pu5Pk3vPPpbzDPqwl7Z+KGuPuNWLFOK0bBy3lEm19lm49ymB5G6ifXkYOkbvA+jMVjsKtFa8O9jTIiw7U1ljegYqKvP31Nk6mJ1QIIoDzM3tSLSIEWYm5faecQg96kxIweOs3YmlEdNK81JAeuDQZ4HzVFgRDjjnoaFs+WkfiJ4Lt0gKVPEXV1A942Zuh5wKd213ZQ2BS1hdSn3ZcVD96XoHjESNtyTjJlTtOcGV5F4CjYfafFN1cxUhqu4ahSchU+/W+xv4qgiIlTsV5/smsQ58tEVN46SxebGfsW5PRsJTmVyZblKkNhGl3lnkFquugtet2RE7/1hODw6QsIqc7FHQmQZK5HoiaCpR/nLsLxLIv63WxB3RFP0R+7SYMlHCj8w0Mw1ACM42v2eyjqLv58qXCYSSzg9q2AV+QGCk45NgZaBQUWa/EzZVyd2oTcCI47QxIbA+UNbmcgAQ+CZ90w1WOjHKJVnZkDf23Cxek6/lcQx0TmMsdfIwFnSvAj+CZRIHggoAra8KZhtRaGpA++gKV8sVNbckBmGTOGch9Ln12cJv2eR9xzl6FuLRCmW7UGPbp6xOhgolpfQkd07yg2BLTjylhSuu0T8ta1X0uU9n5gLh+M+kJf6/uvCJODHHc1wa63Mj/Vw8nuCF+0+mfyq6HaSVTYHRAhLbUIKh6BFff1BQbow46d7QFU9Mj03Y1zL8vY1xlL0KFSwFRVZSGunfa2cZMbR3w1Vn0xivyOvp4j+GhXKgZI08utI0fZXjLx8oMVBZRWRDD6nJzLLOqU+faLHzIybsZNbGO1UDZUF+qlJgY4GJHDO7g8unJ4jHAeS7KgjDANH/aH+JwcJDblCsTW9E768Bv3K4Ult4QBWhviCBmyAWhxKW1IxqXJx4BbaCFWnAFUAky9iX2Oj/12L/+JhbHXQGzcVz3r/wBdhFciyZ177pz8MpxV9Bl0CB4ObxS++6se6tEOpVhcPPaB8nf7vZ9cZzL3rmJWxiJIk20e+KEVNca/M036ouznXGxS4VE9Ct5eZvIL2yLNtzvnoaGBxImKoxpfuGjF5UYn5wgS7D8EkbgDaqGlcIQb861jRDSxjskb/iiJwVw=='
 
   Manager1:
     Type: "AWS::EC2::Instance"
