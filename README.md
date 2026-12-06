@@ -9,14 +9,18 @@ CloudFormation:
   Nginx e NAT.
 - Tres managers do Docker Swarm, um por AZ, com IPs privados fixos.
 - `N` workers de aplicacao em Auto Scaling Group, sem IP publico.
-- MySQL e RabbitMQ em nos dedicados, com volumes EBS proprios.
+- MySQL e RabbitMQ em nos dedicados, com volumes EBS proprios; o Redis roda no
+  no do RabbitMQ e usa o mesmo volume de dados.
+- Bucket S3 de comprovantes e imagens, criado pela stack do cluster e injetado
+  no backend. Comprovantes ficam privados; `servicos/` e `usuarios/` tem
+  leitura publica para o frontend exibir as imagens.
 - Servicos de aplicacao presos a `node.role == worker` e
   `node.labels.role == app`.
-- A aplicacao e publicada automaticamente: o Compose vai embutido no template
-  do cluster e o manager 1 roda o `docker stack deploy` quando o Swarm fica
-  pronto (re-publicacao manual continua disponivel).
-- Data Lake opcional em S3 (Bronze/Silver/Gold) e pipeline ETL diario com
-  Lambda, Glue, Step Functions e EventBridge Scheduler.
+- A aplicacao e publicada automaticamente: Compose e bootstrap fonte em
+  `scripts/` sao empacotados no template do cluster e o manager 1 roda o
+  `docker stack deploy` quando o Swarm fica pronto.
+- Data Lake em S3 (Bronze/Silver/Gold), necessario ao deploy do cluster, e
+  pipeline ETL diario opcional com Lambda, Glue, Step Functions e Scheduler.
 
 > **Estado do laboratorio (ultimo registro: 2026-10-29):** o ambiente AWS foi
 > removido para interromper o consumo. Naquele momento nao havia stacks,
@@ -37,34 +41,48 @@ CloudFormation:
 > `WorkerCount` e `WorkerMaxSize` a 2.
 >
 > **Custo minimo:** os defaults usam `t3.micro` nos gateways e managers,
-> `t3.small` nos workers e nos de dados. O volume raiz de 8 GiB foi testado e
-> **nao e suficiente para o WAHA**: a extracao da imagem enche o disco e a task
-> falha. Por isso o default de `RootVolumeSize` e **20 GiB**; `DataVolumeSize`
-> e 8 GiB. Se o backend ou o WAHA sofrerem OOM, aumente apenas
-> `WorkerInstanceType` para `t3.medium`.
+> `t3.small` nos workers e `t3.medium` nos dois nos de dados. O volume raiz de
+> 8 GiB foi testado e **nao e suficiente para o WAHA**: a extracao da imagem
+> enche o disco e a task falha. Por isso o default de `RootVolumeSize` e
+> **20 GiB**; `DataVolumeSize` tambem e **20 GiB**, para acomodar
+> `/data/mysql`, `/data/rabbitmq` e `/data/redis` (AOF do cache). Se o backend
+> ou o WAHA sofrerem OOM, aumente apenas `WorkerInstanceType` para `t3.medium`.
 >
 > **Ultima execucao validada (historico):** Swarm com 3 managers, 2 workers, 2
 > nos de dados e 2 gateways; stack da aplicacao com todos os servicos em `1/1`;
 > frontend 200, backend 401 (esperado sem credenciais), RabbitMQ, WAHA e
 > `/nginx-health` 200; dados do MySQL e das filas do RabbitMQ preservados;
 > failover e failback do gateway revalidados. O ambiente foi destruido depois
-> dessa validacao; esses resultados nao descrevem recursos ativos. Este README
-> nao consulta a AWS; confirme o estado atual no console.
+> dessa validacao; esses resultados nao descrevem recursos ativos.
+>
+> A stack atualmente descrita tem **8 servicos** (incluindo worker, Redis e Grafana). Este
+> README nao consulta a AWS; confirme o estado atual no console.
 
 ## Como subir
 
-O fluxo recomendado e criar os templates nesta ordem:
+O fluxo recomendado e criar as stacks nesta ordem:
 
 1. `01-network.yml`
 2. `02-gateway.yml`
-3. `03-cluster.yml`
-4. `04-datalake.yml` (opcional)
-5. `05-etl.yml` (opcional, depois dos artefatos e do segredo do MySQL)
+3. `03-datalake.yml` (crie antes de `04-cluster.yml`; o cluster importa o bucket Gold)
+4. `runtime-secret.yml` (segredo de runtime; crie antes do cluster)
+5. `04-cluster.yml`
+6. `05-etl.yml` (opcional, depois do cluster e dos artefatos ETL)
 
 A aplicacao nao exige nenhum passo extra: o Compose esta embutido no template
 do cluster e e publicado sozinho pelo manager 1 quando o Swarm fica pronto. O
-Data Lake e o ETL sao opcionais e podem ser implantados depois do cluster; o ETL
-usa a rede e o MySQL do cluster para a coleta SQL.
+template cria o bucket de comprovantes/imagens; o bootstrap recebe os nomes dos
+buckets diretamente dos outputs CloudFormation e passa ao backend via `AWS_S3_*`.
+Comprovantes ficam privados; imagens em `servicos/` e `usuarios/` podem ser lidas publicamente.
+
+O template **nao constroi imagens**. Se o codigo do backend foi alterado (por
+exemplo, para reativar o cache Redis), publique uma nova imagem
+`billhebertpdc/studio-essencia-backend:latest` antes de atualizar a stack:
+
+```powershell
+docker build -t billhebertpdc/studio-essencia-backend:latest .\studio-many-web-backend
+docker push billhebertpdc/studio-essencia-backend:latest
+```
 
 Os comandos de CLI estao nas secoes abaixo; o mesmo fluxo pode ser feito pelo
 console com os mesmos parametros. O deploy cria um novo Elastic IP; ele pode ser
@@ -92,12 +110,14 @@ NAT 0.0.0.0/0 -> cluster
    |
    +--> MySQL    10.20.11.20 (worker role=database)
    +--> RabbitMQ 10.20.12.20 (worker role=rabbitmq)
+   |       +--> Redis (mesmo no do RabbitMQ, /data/redis)
 ```
 
 O Nginx usa os tres IPs fixos dos managers como upstream. Os managers
-participam do ingress routing mesh, mas nao executam tarefas de aplicacao.
+participam do ingress routing mesh, mas nao executam tarefas de aplicacao. O
+Redis e interno ao cluster: nao tem porta publicada no gateway.
 
-Opcionalmente, o Data Lake fica fora da VPC:
+O Data Lake fica fora da VPC:
 
 ```text
 Lambda api-collector ---> S3 Bronze <--- Lambda mysql-collector
@@ -114,34 +134,56 @@ Lambda api-collector ---> S3 Bronze <--- Lambda mysql-collector
 |---|---|
 | `01-network.yml` | VPC, duas sub-redes publicas, tres privadas, route tables e security groups |
 | `02-gateway.yml` | Dois gateways Nginx/NAT, um EIP (exportado), rotas privadas e agente de failover |
-| `03-cluster.yml` | Tres managers, workers, MySQL/RabbitMQ, EBS, labels e **publicacao automatica da aplicacao** (payload embutido) |
-| `04-datalake.yml` | Buckets privados Bronze, Silver, Gold e bucket de artefatos das ETLs |
+| `03-datalake.yml` | Buckets privados Bronze, Silver, Gold e bucket de artefatos das ETLs |
+| `runtime-secret.yml` | Segredo de runtime da aplicação no Secrets Manager; informa o ARN ao cluster |
+| `04-cluster.yml` | Tres managers, workers, MySQL/RabbitMQ/Redis, bucket S3 de comprovantes/imagens, EBS, labels e **publicacao automatica da aplicacao** (payload embutido) |
 | `05-etl.yml` | Lambdas de coleta, jobs Glue, Step Functions e agendamento diario |
 | `cloudformation.yml` | Template legado de stack unica; nao faz parte da arquitetura alvo (ver secao "Template legado") |
 
 Observacoes:
 
-- O `03-cluster.yml` contem o Compose e o script de bootstrap compactados na
-  linha `AppPayload:`. Os arquivos-fonte desse payload nao acompanham este
-  repositorio.
+- O `04-cluster.yml` contem o bootstrap do cluster, o Compose, scripts e arquivos
+  de provisionamento compactados na linha `AppPayload:`. As fontes mantidas estao
+  neste repositorio em `scripts/`, `rabbitmq.conf` e `grafana/`.
+- O dashboard do Grafana exibe os indicadores Gold da API. O painel de métricas
+  CloudWatch foi removido para não depender de permissões IAM extras no LabRole.
+- O `AllowedAdminCidr` da rede tambem controla o acesso direto ao Grafana, WAHA,
+  RabbitMQ e SSH. Alinhe `GrafanaAdminCidr` na stack gateway com o mesmo IP `/32`.
 - O `05-etl.yml` pressupoe que os pacotes das Lambdas e os scripts do Glue ja
   estejam no bucket de artefatos. O codigo-fonte e o script de empacotamento do
   ETL tambem nao acompanham este repositorio.
+- Contrato dos snapshots Gold consumidos pelo backend: `dashboard/data=YYYY-MM-DD/dashboard-data.json`
+  e `dados-no-show/data=YYYY-MM-DD/agendamentos.json`. Os jobs Glue externos
+  precisam publicar esses nomes/prefixos; sem os artefatos Glue nao ha validacao
+  end-to-end da forma/schema dos snapshots.
 
 ## Pre-requisitos
 
 - AWS CLI configurada na conta academica (v1 ou v2).
 - Key Pair existente na regiao. O mesmo par e usado nos gateways e nos nos.
 - `LabInstanceProfile` disponivel. Ele e usado por gateways, managers, workers,
-  MySQL e RabbitMQ.
-- Permissoes de EC2, Auto Scaling, EBS, CloudFormation e Elastic IP.
+  MySQL e RabbitMQ; o backend usa o perfil para acessar S3 e ler o segredo de
+  runtime.
+- A role associada ao `LabInstanceProfile` (no laboratorio, `LabRole`) é usada
+  pela aplicação para acessar S3 e Secrets Manager. As stacks colocam grants
+  nas resource policies do bucket Gold, do bucket de comprovantes e do segredo,
+  sem tentar alterar a role preexistente. O laboratório ainda precisa permitir
+  `s3:PutBucketPolicy` e `secretsmanager:PutResourcePolicy` ao criar/atualizar
+  essas stacks; a role também precisa não ter um `Deny`/permissions boundary que
+  bloqueie as chamadas de runtime.
+- A stack 05 cria roles proprias para Lambdas, Glue, Step Functions e Scheduler;
+  o deployer precisa poder cria-las e anexar policies. Essas permissoes ETL nao
+  precisam ser concedidas ao `LabRole` do cluster.
+- Permissoes de EC2, Auto Scaling, EBS, CloudFormation, Elastic IP e S3. Para o
+  ETL opcional, tambem Secrets Manager, Lambda, Glue, Step Functions e
+  EventBridge Scheduler.
 - O agente de failover usa o instance profile para chamar as APIs EC2. Se o
   laboratorio bloquear `ec2:AssociateAddress`, `ec2:ReplaceRoute` ou
   `ec2:ModifyInstanceAttribute`, o failover automatico nao funciona; use o
   procedimento manual da secao 9.
 - Para o Data Lake/ETL: permissoes de S3, Lambda, Glue, Step Functions,
   EventBridge Scheduler, Secrets Manager e IAM. O AWS Academy pode restringir
-  parte desses servicos; valide antes de implantar as stacks 04 e 05.
+  parte desses servicos; valide antes de implantar as stacks 03 e 05.
 - Para o ETL: artefatos publicados no bucket ETL e um segredo do Secrets
   Manager com as credenciais do MySQL.
 
@@ -158,16 +200,60 @@ Execute a partir da raiz do repositorio:
 ```powershell
 Set-Location "<caminho-do-repositorio>"
 
-$Region = "us-west-2"
+$Region = "us-east-1"
 $KeyName = "studio-essencia-key"
 $MyIp = (Invoke-RestMethod -Uri "https://checkip.amazonaws.com").Trim()
 $MyIp
 ```
 
-`us-west-2` e a regiao do laboratorio atual; os templates sao agnosticos de
-regiao, exceto o template legado `cloudformation.yml`, que fixa AZs de
-`us-east-1`. Use `$MyIp/32` em `AllowedAdminCidr`. Ela libera SSH no gateway,
-SSH/SFTP via ProxyCommand nos nos privados, RabbitMQ e WAHA.
+Crie o segredo de runtime antes da stack do cluster usando `runtime-secret.yml`.
+Na regiao em que esta criando a infraestrutura, abra CloudFormation, escolha
+**Create stack > With new resources (standard)**, envie esse template e use o
+nome de stack `studio-runtime-secret`. Gere oito valores diferentes localmente
+(por exemplo, `openssl rand -hex 32`) e informe-os nos parametros secretos; nao
+os grave no repositorio, em comandos ou em capturas de tela. Todos os parametros
+sao `NoEcho` e aceitam apenas hexadecimal; o comando gera 64 caracteres, o
+minimo exigido por `JwtSecret` (32 bytes). Mantenha
+`ProjectName=studio-essencia` e `Environment=dev` para criar
+`studio-essencia/dev/runtime`.
+
+Quando a stack `studio-runtime-secret` terminar em `CREATE_COMPLETE`, copie o
+output `AppRuntimeSecretArn` e informe esse valor no parametro de mesmo nome da
+stack `04-cluster.yml`. O ARN tambem pode ser consultado pela CLI:
+
+```powershell
+$AppRuntimeSecretArn = aws cloudformation describe-stacks `
+  --stack-name studio-runtime-secret `
+  --region $Region `
+  --query "Stacks[0].Outputs[?OutputKey=='AppRuntimeSecretArn'].OutputValue" `
+  --output text
+```
+
+O segredo usa `MYSQL_USER` e `RABBITMQ_USER` iguais a `studio_app` e inicia o
+worker de mensagens com e-mail `noop`. A resource policy do segredo concede
+`secretsmanager:GetSecretValue` ao `LabRole`; CloudFormation tambem precisa de
+permissao para criar o segredo e aplicar a policy. Se o laboratorio negar
+`secretsmanager:CreateSecret`, peca ao administrador uma role/permissao aprovada:
+essa stack nao contorna as restricoes IAM. O recurso tem `DeletionPolicy: Retain` para evitar apagar o
+segredo ao remover a stack.
+
+Para SMTP autenticado, atualize o segredo incluindo `MAIL_USERNAME`,
+`MAIL_PASSWORD` e `EMAIL_PROVIDER=smtp` (alem dos demais campos de configuracao);
+com `EMAIL_PROVIDER=noop`, os campos de usuario e senha de e-mail ficam vazios.
+Rotacionar as senhas do MySQL e RabbitMQ tambem exige atualizar as credenciais
+nos servicos/bancos com volumes persistentes, nao apenas no Secrets Manager.
+Guarde os valores gerados em um cofre seguro seu: `NoEcho` mascara os valores no
+CloudFormation, mas nao permite recupera-los depois. Nao atualize/recrie essa
+stack sem planejar a rotacao coordenada do segredo e das credenciais dos servicos.
+
+Use a mesma regiao para todas as stacks e para o segredo, por exemplo
+`us-east-1` no laboratorio atual. Os templates sao agnosticos de regiao, exceto
+o template legado `cloudformation.yml`, que fixa AZs de `us-east-1`. Use
+`$MyIp/32` em `AllowedAdminCidr`; isso libera SSH no gateway,
+SSH/SFTP via ProxyCommand, RabbitMQ, WAHA e a porta direta Grafana 3001. Use o
+mesmo CIDR no parametro `GrafanaAdminCidr` da stack gateway. A rota
+`http://<EIP>:3001/grafana/` tambem aplica allow/deny no Nginx e exige login
+Grafana.
 
 ## 2. Validar os templates
 
@@ -179,10 +265,13 @@ aws cloudformation validate-template `
   --template-body file://02-gateway.yml --region $Region
 
 aws cloudformation validate-template `
-  --template-body file://03-cluster.yml --region $Region
+  --template-body file://03-datalake.yml --region $Region
 
 aws cloudformation validate-template `
-  --template-body file://04-datalake.yml --region $Region
+  --template-body file://runtime-secret.yml --region $Region
+
+aws cloudformation validate-template `
+  --template-body file://04-cluster.yml --region $Region
 
 aws cloudformation validate-template `
   --template-body file://05-etl.yml --region $Region
@@ -224,6 +313,7 @@ aws cloudformation deploy `
     KeyName=$KeyName `
     GatewayInstanceType=t3.micro `
     GatewayRootVolumeSize=8 `
+    GrafanaAdminCidr="$MyIp/32" `
     Manager1PrivateIp=10.20.11.10 `
     Manager2PrivateIp=10.20.12.10 `
     Manager3PrivateIp=10.20.13.10 `
@@ -277,10 +367,15 @@ enquanto os managers ainda nao existem; o health acima testa o processo.
 
 Pela AWS CLI, a partir da raiz do repositorio:
 
+Antes deste passo, crie a stack `studio-datalake` conforme a secao 10.1. O
+cluster importa o export do nome do bucket Gold publicado por ela. O parametro
+SSM da stack 03 permanece disponivel para compatibilidade, mas nao e usado pelo
+bootstrap do cluster.
+
 ```powershell
 aws cloudformation deploy `
   --stack-name studio-cluster `
-  --template-file 03-cluster.yml `
+  --template-file 04-cluster.yml `
   --parameter-overrides `
     NetworkStackName=studio-network `
     GatewayStackName=studio-gateway `
@@ -289,26 +384,44 @@ aws cloudformation deploy `
     KeyName=$KeyName `
     ManagerInstanceType=t3.micro `
     WorkerInstanceType=t3.small `
-    DataInstanceType=t3.small `
+    DataInstanceType=t3.medium `
     WorkerCount=2 `
     WorkerMaxSize=2 `
     RootVolumeSize=20 `
-    DataVolumeSize=8 `
+    DataVolumeSize=20 `
     Manager1PrivateIp=10.20.11.10 `
     Manager2PrivateIp=10.20.12.10 `
     Manager3PrivateIp=10.20.13.10 `
     MySqlPrivateIp=10.20.11.20 `
     RabbitMqPrivateIp=10.20.12.20 `
+    AppRuntimeSecretArn=$AppRuntimeSecretArn `
+    DataLakeStackName=studio-datalake `
   --region $Region
 ```
 
+O nome do bucket Gold e obtido automaticamente do output exportado pela stack 03.
+Confirme que `ProjectName=essencia-lake` e `Environment=dev` correspondem ao
+bucket onde a ETL publica os dados. Para conferir o bucket de comprovantes
+criado pelo cluster, consulte o output:
+
+```powershell
+$ComprovantesBucket = aws cloudformation describe-stacks `
+  --stack-name studio-cluster --region $Region `
+  --query "Stacks[0].Outputs[?OutputKey=='ComprovantesBucketName'].OutputValue" --output text
+```
+
+Esse output só existe após a primeira criação do cluster. O backend já recebe o
+nome automaticamente no bootstrap; a stack ETL não precisa desse bucket.
+
 A arquitetura completa tem `N + 7` instancias: `N` workers de aplicacao, 3
-managers, 2 gateways, 1 MySQL e 1 RabbitMQ. A stack do cluster cria `N + 5`
-(workers, managers, MySQL e RabbitMQ); os 2 gateways vem da stack anterior.
+managers, 2 gateways, 1 MySQL e 1 RabbitMQ. O Redis e um servico no mesmo no do
+RabbitMQ, nao uma instancia extra. A stack do cluster cria `N + 5` (workers,
+managers, MySQL e RabbitMQ); os 2 gateways vem da stack anterior.
 No AWS Academy, use **`N=2`**: sao 9 instancias running. `N=3` exigiria 10;
 para caber em 9 seria preciso parar o gateway reserva (perdendo o failover) ou
 outro papel. Lambda apenas automatiza start/stop; ela nao cria capacidade nem
-resolve o limite de 9 running.
+resolve o limite de 9 running. O bucket S3 de comprovantes tambem e criado por
+essa stack e nao consome instancias.
 
 O root de 8 GiB nao acomoda a imagem do WAHA; o default atual e 20 GiB. Para
 reaproveitar volumes de dados retidos (por exemplo, apos remover a stack do
@@ -332,25 +445,42 @@ stack com backup ou aplicando `modify-volume` + `growpart`/`resize2fs`.
 
 Os managers usam IPs fixos porque o Nginx aponta para eles. Os workers de
 aplicacao usam o Auto Scaling Group nas tres sub-redes privadas. MySQL e
-RabbitMQ sao instancias unicas; nao sao alta disponibilidade.
+RabbitMQ sao instancias unicas; nao sao alta disponibilidade. O Redis roda no
+mesmo no do RabbitMQ e tambem e ponto unico, mas e apenas cache: se ele cair, o
+backend segue lendo do MySQL e registra um aviso no log, gracas ao
+`CacheErrorHandler`.
 
 O `docker swarm init` fixa o pool overlay em `172.30.0.0/16` (`/24` por rede)
 para nao colidir com a VPC `10.20.0.0/16`.
 
-**Publicacao automatica da aplicacao:** o `03-cluster.yml` embute o Compose e o
-script de bootstrap no user-data do manager 1 (payload LZMA+base64 na linha
-`AppPayload:`). O manager 1 decodifica o payload em `/opt/studio/d.sh` e o
-executa em background: ele espera os 7 nos `Ready` e as 4 labels de papel,
-exporta `API_BASE_URL`/`CORS_ALLOWED_ORIGINS` com o EIP importado da stack
+**Publicacao automatica da aplicacao:** o `04-cluster.yml` embute o bootstrap,
+Compose e configuracoes no user-data do manager 1 (payload TAR.GZ/base64 na linha
+`AppPayload:`). O manager 1 extrai em `/opt/studio/` e inicia o deploy em
+background: ele espera os nos `Ready` e as labels de papel, le o
+JSON de runtime no Secrets Manager e cria Docker secrets imutaveis, com nomes
+versionados pelo hash do conteudo e sem exportar valores secretos para o shell.
+Exporta `API_BASE_URL` e `CORS_ALLOWEDORIGINS` com o EIP importado da stack
 `studio-gateway` (output `PublicIp`, exportado como
 `${AWS::StackName}-PublicIp`) e roda `docker stack deploy`. A stack do cluster
 conclui antes disso; o progresso fica em `/var/log/studio-app-deploy.log` no
 manager 1.
 
-Os arquivos-fonte do Compose e do bootstrap nao acompanham este repositorio. O
-payload embutido no `03-cluster.yml` e a fonte usada no deploy; para alterar a
-aplicacao, e preciso reconstruir o payload com as fontes originais e substituir
-a linha `AppPayload:` antes de criar ou atualizar a stack do cluster.
+As fontes do Compose/bootstrap estao em `scripts/` e as configuracoes do Grafana
+em `grafana/`. O bootstrap tambem registra essas configuracoes como Docker configs
+versionadas pelo SHA-256. Regenere o payload antes de implantar alteracoes:
+
+```powershell
+python scripts/build-app-payload.py
+```
+
+A stack publicada tem oito servicos, incluindo o worker de mensagens, Redis e
+Grafana. O Grafana fica
+em `http://<EIP>:3001/grafana/`, protegido por `GrafanaAdminCidr` no Nginx,
+`AllowedAdminCidr` no security group e autenticacao propria do Grafana. A senha
+admin e fornecida via Docker secret derivado de `GRAFANA_ADMIN_PASSWORD`. O
+dashboard nao consulta CloudWatch; nao ha access keys no Compose. As consultas
+dos coletores assumem `ProjectName=essencia-lake` e `Environment=dev`; ajuste as
+dimensoes no dashboard JSON se esses parametros mudarem.
 
 Saidas uteis:
 
@@ -414,10 +544,11 @@ labeler aplica automaticamente:
 - `role=manager` nos managers;
 - `role=app` nos workers de aplicacao;
 - `role=database` no MySQL;
-- `role=rabbitmq` no RabbitMQ.
+- `role=rabbitmq` no RabbitMQ (e no Redis, que roda no mesmo no).
 
 Nao rotule manualmente os nos; os hostnames `manager-*`, `app-worker-*`,
-`mysql-data` e `rabbitmq-data` sao usados pelo labeler.
+`mysql-data` e `rabbitmq-data` sao usados pelo labeler. O Redis usa as
+constraints `role=rabbitmq` e `node.hostname == rabbitmq-data`.
 
 ## 7. Aplicacao: automatica (com re-publicacao manual)
 
@@ -447,6 +578,40 @@ docker stack services studio-essencia
 docker service ps studio-essencia_studio-essencia-backend
 docker service ps studio-essencia_mysql
 docker service ps studio-essencia_rabbitmq
+docker service ps studio-essencia_redis
+```
+
+O deploy automatico considera a aplicacao pronta quando os **8 servicos**
+estao em `1/1` (`mysql`, `rabbitmq`, `redis`, `waha`, `backend`, worker,
+frontend e Grafana).
+
+### Cache Redis
+
+O backend usa o Redis para cachear a listagem de servicos (`servicos`), com TTL
+de 10 minutos. Alteracoes em servicos, categorias, profissionais, perfis ou
+horarios invalidam a cache. Se o Redis estiver fora, o backend registra um
+aviso e continua consultando o MySQL.
+
+Para inspecionar:
+
+```bash
+docker service ps studio-essencia_redis
+docker service logs --tail 100 studio-essencia_redis
+docker exec $(docker ps -q -f name=studio-essencia_redis) redis-cli ping
+docker exec $(docker ps -q -f name=studio-essencia_redis) redis-cli --scan --pattern 'servicos*'
+```
+
+O `ping` deve retornar `PONG`. Depois de uma alteracao de servico, as chaves
+`servicos*` devem desaparecer e ser recriadas na proxima listagem. O Redis usa
+`--appendonly yes`, com AOF em `/data/redis` no no `rabbitmq-data`.
+
+Se o no `rabbitmq-data` ja existia antes desta mudanca, o user-data nao roda de
+novo em um update de stack. Antes de atualizar, crie o diretorio com o UID do
+Redis (rode no no de dados, via gateway):
+
+```bash
+sudo install -d -m 0770 /data/redis
+sudo chown 999:999 /data/redis
 ```
 
 Se um servico ficar `Pending`, confira os labels:
@@ -462,11 +627,20 @@ Use sempre o mesmo EIP:
 
 - Frontend: `http://<EIP>/`
 - Swagger/API: `http://<EIP>:8080/swagger-ui.html`
-- RabbitMQ: `http://<EIP>:15672` (`admin` / `admin`)
+- RabbitMQ: `http://<EIP>:15672` (credenciais definidas no secret runtime)
 - WAHA: `http://<EIP>:3000`
+- Grafana: `http://<EIP>:3001/grafana/` (login `admin`, senha guardada em Secrets Manager)
 - Health do Nginx: `http://<EIP>/nginx-health`
 
-RabbitMQ e WAHA sao liberados apenas para `AllowedAdminCidr`.
+RabbitMQ, WAHA e Grafana sao liberados apenas para `AllowedAdminCidr`. Para o
+Grafana, passe o mesmo CIDR no parametro `GrafanaAdminCidr` da stack gateway.
+WAHA inicia com API key e senha do dashboard habilitadas, obtidas do secret de
+runtime; nao ha credenciais padrao admin/admin.
+
+As credenciais do painel RabbitMQ sao `RABBITMQ_USER`/`RABBITMQ_PASSWORD` do
+segredo runtime. O worker de mensagens se conecta como esse mesmo usuario; se o
+RabbitMQ ja tiver sido inicializado em um volume persistente com outra senha,
+atualize-a no broker antes de trocar o secret.
 
 ## 9. Failover e failback
 
@@ -610,17 +784,18 @@ Nao atualize a stack do gateway enquanto o EIP estiver na reserva: o
 CloudFormation pode tentar reaplicar a associacao original do EIP e as rotas.
 Se precisar atualizar, faca o failback antes.
 
-## 10. Data Lake e ETL (opcional)
+## 10. Data Lake e ETL
 
-As stacks 04 e 05 sao opcionais e nao alteram o cluster, mas o ETL usa a VPC, o
-NAT e o MySQL criados pelas stacks 01, 02 e 03.
+O Data Lake (stack 03) precisa existir antes da stack 04, por causa da
+referencia CloudFormation ao bucket Gold. A stack ETL (05) e
+opcional; ela usa a VPC, o NAT e o MySQL das stacks 01, 02 e 04.
 
 ### 10.1 Buckets do Data Lake
 
 ```powershell
 aws cloudformation deploy `
   --stack-name studio-datalake `
-  --template-file 04-datalake.yml `
+  --template-file 03-datalake.yml `
   --parameter-overrides `
     ProjectName=essencia-lake `
     Environment=dev `
@@ -675,14 +850,24 @@ a stack 05 apenas referencia os objetos acima.
 
 ### 10.3 Segredo do MySQL
 
-O coletor SQL le as credenciais do Secrets Manager. Crie ou atualize o segredo
-com um JSON contendo `username` e `password` do MySQL:
+O coletor SQL le as credenciais do Secrets Manager em um JSON contendo `username`
+e `password` do MySQL. Grave `mysql-etl-secret.json` localmente, protegido, e
+crie/atualize o secret sem expor a senha em argumentos:
+
+Obtenha o valor `MYSQL_PASSWORD` do seu cofre local de segredos e escreva o JSON
+sem imprimir o conteudo no terminal; nao copie o marcador de exemplo como senha.
+O usuario e a senha devem corresponder ao segredo runtime do cluster; por padrao,
+o usuario e `studio_app`. Estrutura esperada do arquivo local:
+
+```json
+{"username":"studio_app","password":"<MYSQL_PASSWORD do cofre local>"}
+```
 
 ```powershell
 aws secretsmanager create-secret `
   --name studio-essencia/mysql `
   --region $Region `
-  --secret-string '{"username":"admin","password":"<senha-do-mysql>"}'
+  --secret-string file://mysql-etl-secret.json
 ```
 
 Se o segredo ja existir:
@@ -691,10 +876,10 @@ Se o segredo ja existir:
 aws secretsmanager put-secret-value `
   --secret-id studio-essencia/mysql `
   --region $Region `
-  --secret-string '{"username":"admin","password":"<senha-do-mysql>"}'
+  --secret-string file://mysql-etl-secret.json
 ```
 
-As credenciais precisam ser as mesmas usadas pela aplicacao e pelo MySQL. O ARN
+Apague o arquivo local protegido apos o uso. As credenciais precisam ser as mesmas usadas pela aplicacao e pelo MySQL. O ARN
 e passado no parametro `DatabaseSecretArn`.
 
 ### 10.4 Stack do ETL
@@ -737,7 +922,9 @@ Parametros opcionais:
 - `Latitude` e `Longitude`: coordenadas usadas na coleta meteorologica;
 - `ScheduleState=DISABLED`: cria o agendamento desligado;
 - `DashboardSchemaS3Uri`: URI `s3://...` do JSON Schema do dashboard; sem ela,
-  a etapa dashboard -> Gold e ignorada.
+  a etapa dashboard -> Gold e ignorada;
+- `DnsResolverIp`: IP do resolver DNS da VPC (default `10.20.0.2`). Ajuste se o
+  `VpcCidr` da stack de rede nao for `10.20.0.0/16`.
 
 A stack cria:
 
@@ -756,10 +943,10 @@ Acompanhe as execucoes no console do Step Functions, nos logs do CloudWatch
 `/aws/lambda/essencia-lake-dev-mysql-collector`) e no historico dos jobs do
 Glue.
 
-> **Limitacao conhecida:** o security group da Lambda ETL libera saida para o
-> MySQL e para HTTPS (443), mas nao libera DNS (UDP/TCP 53). Se a coleta MySQL
-> falhar ao resolver S3 ou Secrets Manager, adicione uma regra de egress para
-> `10.20.0.2:53` (resolver da VPC) no security group da Lambda.
+> **DNS do ETL:** o security group da Lambda ETL libera saida para o MySQL,
+> HTTPS (443) e DNS da VPC (UDP/TCP 53) no IP `DnsResolverIp`. O default e
+> `10.20.0.2`, o resolver da VPC `10.20.0.0/16`; se voce mudou o `VpcCidr` da
+> stack de rede, ajuste esse parametro no deploy da stack 05.
 
 ## 11. Dados e backup
 
@@ -768,9 +955,12 @@ Os bind mounts sao:
 
 - MySQL: `/data/mysql`
 - RabbitMQ: `/data/rabbitmq`
+- Redis: `/data/redis` (no mesmo volume do RabbitMQ, com AOF habilitado)
 
 Os volumes continuam existindo quando a stack do cluster e removida. Eles nao
 sao backup: se a instancia ou o volume for perdido, os dados podem ser perdidos.
+O Redis e cache e pode ser reconstruido a partir do MySQL, mas o AOF evita
+perder a cache em um restart normal do servico.
 Antes de uso real, configure snapshot EBS, teste a restauracao e defina RPO/RTO.
 Na ultima migracao foram criados snapshots EBS dos dois volumes; no teardown de
 2026-10-29 os volumes e os snapshots foram excluidos junto com o restante do
@@ -789,21 +979,27 @@ Para restaurar, crie um volume na mesma AZ a partir do snapshot, anexe-o ao no
 de dados, monte em `/data` e valide MySQL/RabbitMQ antes de liberar a aplicacao.
 Um snapshot maior nao pode ser restaurado em um volume menor.
 
-Os buckets do Data Lake usam versionamento e `Retain`. Eles tambem nao sao
-backup: versionamento protege contra sobrescrita e exclusao acidental, mas nao
-substitui uma copia em outra conta/regiao.
+Os buckets do Data Lake e o bucket de comprovantes do cluster usam
+versionamento e `Retain`. O bucket do cluster mantem comprovantes privados, mas
+libera `s3:GetObject` publico apenas para `servicos/*` e `usuarios/*`, porque o
+frontend usa as URLs diretamente em `<img>`. Eles tambem nao sao backup:
+versionamento protege contra sobrescrita e exclusao acidental, mas nao substitui
+uma copia em outra conta/regiao.
 
 MySQL e RabbitMQ continuam sendo pontos unicos de falha; uma falha de AZ que
-contenha o MySQL derruba o banco.
+contenha o MySQL derruba o banco. O Redis compartilha o no do RabbitMQ; se ele
+cair, o backend degrada para consultas ao MySQL e volta a cachear quando o
+servico reiniciar.
 
 ## 12. Custo, cotas e limite de 9 instancias
 
-- Instancias: `N + 7`; com `N=2`, sao 9 running.
-- vCPU aproximado: `14 + 2N` com `t3.micro` e `t3.small`; com `N=2`, 18 vCPU.
-- Tipos padrao: `t3.micro` (2 gateways e 3 managers) e `t3.small` (2 workers e
-  2 nos de dados).
+- Instancias: `N + 7`; com `N=2`, sao 9 running. O Redis nao adiciona instancia.
+- vCPU aproximado: `14 + 2N`; com `N=2`, 18 vCPU.
+- Tipos padrao: `t3.micro` (2 gateways e 3 managers), `t3.small` (2 workers) e
+  `t3.medium` (2 nos de dados: MySQL e RabbitMQ+Redis).
 - Volumes: 20 GiB de root nos nos do cluster (8 GiB falhou no WAHA) e 8 GiB
-  nos gateways; 8 GiB de dados para novos volumes MySQL/RabbitMQ.
+  nos gateways; 20 GiB de dados para novos volumes MySQL e RabbitMQ (Redis
+  incluido no volume do RabbitMQ).
 - Um Elastic IP.
 - Sem NLB e sem NAT Gateway.
 - Data Lake/ETL: S3, Lambda, Glue, Step Functions e Scheduler ficam fora da
@@ -859,8 +1055,9 @@ foreach ($Stack in $Stacks) {
 }
 ```
 
-A remocao das stacks retem os volumes EBS do MySQL e do RabbitMQ e os quatro
-buckets do Data Lake. Depois de confirmar que os dados podem ser descartados:
+A remocao das stacks retem os volumes EBS do MySQL e do RabbitMQ (com o AOF do
+Redis) e os quatro buckets do Data Lake, alem do bucket de comprovantes do
+cluster. Depois de confirmar que os dados podem ser descartados:
 
 - volumes: liste por `tag:Project=studio-essencia` e exclua com
   `aws ec2 delete-volume`;

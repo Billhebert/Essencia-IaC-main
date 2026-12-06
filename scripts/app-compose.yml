@@ -1,0 +1,404 @@
+services:
+  mysql:
+    image: mysql:8.4
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export MYSQL_USER="$$(cat /run/secrets/mysql_user)"
+        exec docker-entrypoint.sh mysqld
+    environment:
+      MYSQL_DATABASE: studioessencia
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/mysql_root_password
+      MYSQL_PASSWORD_FILE: /run/secrets/mysql_password
+      TZ: America/Sao_Paulo
+    ports:
+      - target: 3306
+        published: 3306
+        protocol: tcp
+        mode: host
+    volumes:
+      - /data/mysql:/var/lib/mysql
+    secrets:
+      - mysql_root_password
+      - mysql_user
+      - mysql_password
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      studio-network:
+        aliases: [mysql]
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == worker
+          - node.labels.role == database
+      restart_policy:
+        condition: on-failure
+      resources:
+        limits:
+          memory: 1024M
+
+  rabbitmq:
+    image: rabbitmq:4-management
+    environment:
+      TZ: America/Sao_Paulo
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export RABBITMQ_DEFAULT_USER="$$(cat /run/secrets/rabbitmq_user)"
+        export RABBITMQ_DEFAULT_PASS="$$(cat /run/secrets/rabbitmq_password)"
+        exec docker-entrypoint.sh rabbitmq-server
+    ports:
+      - target: 15672
+        published: 15672
+        protocol: tcp
+        mode: ingress
+    volumes:
+      - /data/rabbitmq:/var/lib/rabbitmq
+    secrets:
+      - rabbitmq_user
+      - rabbitmq_password
+    configs:
+      - source: rabbitmq_config
+        target: /etc/rabbitmq/rabbitmq.conf
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      studio-network:
+        aliases: [rabbitmq]
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == worker
+          - node.labels.role == rabbitmq
+      restart_policy:
+        condition: on-failure
+      resources:
+        limits:
+          memory: 512M
+
+  waha:
+    image: devlikeapro/waha:latest
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export WAHA_API_KEY="$$(cat /run/secrets/waha_api_key)"
+        export WHATSAPP_API_KEY="$$WAHA_API_KEY"
+        export WAHA_DASHBOARD_PASSWORD="$$(cat /run/secrets/waha_dashboard_password)"
+        export WHATSAPP_SWAGGER_PASSWORD="$$WAHA_DASHBOARD_PASSWORD"
+        exec /entrypoint.sh
+    environment:
+      WAHA_NO_API_KEY: "False"
+      WHATSAPP_API_KEY_EXCLUDE_PATH: "health,ping"
+      WAHA_DASHBOARD_USERNAME: admin
+      WHATSAPP_SWAGGER_USERNAME: admin
+      WAHA_DASHBOARD_NO_PASSWORD: "False"
+      WHATSAPP_SWAGGER_NO_PASSWORD: "False"
+      WAHA_PRINT_QR: "true"
+      WHATSAPP_DEFAULT_ENGINE: NOWEB
+      WHATSAPP_START_SESSION: "default"
+      WHATSAPP_RESTART_ALL_SESSIONS: "True"
+      TZ: America/Sao_Paulo
+    ports:
+      - target: 3000
+        published: 3000
+        protocol: tcp
+        mode: ingress
+    volumes:
+      - waha_instances:/app/.sessions
+    secrets:
+      - waha_api_key
+      - waha_dashboard_password
+    networks:
+      studio-network:
+        aliases: [waha]
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == worker
+          - node.labels.role == app
+      restart_policy:
+        condition: on-failure
+      resources:
+        limits:
+          memory: 512M
+
+  studio-essencia-backend:
+    image: billhebertpdc/studio-essencia-backend:latest
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export SPRING_DATASOURCE_USERNAME="$$(cat /run/secrets/mysql_user)"
+        export SPRING_DATASOURCE_PASSWORD="$$(cat /run/secrets/mysql_password)"
+        export JWT_SECRET="$$(cat /run/secrets/jwt_secret)"
+        export RABBITMQ_USERNAME="$$(cat /run/secrets/rabbitmq_user)"
+        export RABBITMQ_PASSWORD="$$(cat /run/secrets/rabbitmq_password)"
+        exec /opt/jre/bin/java -XX:MaxRAMPercentage=75 -jar /app/app.jar
+    environment:
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/studioessencia?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=America/Sao_Paulo"
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: com.mysql.cj.jdbc.Driver
+      SPRING_JPA_DDL_AUTO: "none"
+      SPRING_SQL_INIT_MODE: "always"
+      SPRING_SQL_INIT_DATA_LOCATIONS: "classpath:db/init.sql"
+      CORS_ALLOWEDORIGINS: "${CORS_ALLOWEDORIGINS:-http://localhost:5173}"
+      JWT_VALIDITY: "3600"
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      TZ: America/Sao_Paulo
+      JAVA_TOOL_OPTIONS: "-Duser.timezone=America/Sao_Paulo -XX:MaxRAMPercentage=60 -XX:MaxRAM=512m"
+      AWS_S3_REGION: "${AWS_REGION:?AWS region obrigatoria}"
+      AWS_S3_BUCKET_GOLD: "${AWS_S3_BUCKET_GOLD:?bucket Gold obrigatorio}"
+      AWS_S3_BUCKET_COMPROVANTES: "${AWS_S3_BUCKET_COMPROVANTES:?bucket comprovantes obrigatorio}"
+      DASHBOARD_API_TOKEN_FILE: /run/secrets/dashboard_api_token
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+    ports:
+      - target: 8080
+        published: 8080
+        protocol: tcp
+        mode: ingress
+    volumes:
+      - backend_uploads:/app/uploads
+    secrets:
+      - dashboard_api_token
+      - mysql_user
+      - mysql_password
+      - jwt_secret
+      - rabbitmq_user
+      - rabbitmq_password
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/swagger-ui.html"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+    networks:
+      studio-network:
+        aliases: [studio-essencia-backend]
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == worker
+          - node.labels.role == app
+      restart_policy:
+        condition: on-failure
+      resources:
+        limits:
+          memory: 1536M
+
+  studio-essencia-actions-service:
+    image: billhebertpdc/studio-essencia-actions-service:latest
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export RABBITMQ_USERNAME="$$(cat /run/secrets/rabbitmq_user)"
+        export RABBITMQ_PASSWORD="$$(cat /run/secrets/rabbitmq_password)"
+        export WAHA_API_KEY="$$(cat /run/secrets/waha_api_key)"
+        if [ -r /run/secrets/mail_username ]; then export MAIL_USERNAME="$$(cat /run/secrets/mail_username)"; fi
+        if [ -r /run/secrets/mail_password ]; then export MAIL_PASSWORD="$$(cat /run/secrets/mail_password)"; fi
+        exec /opt/jre/bin/java -XX:MaxRAMPercentage=75 -jar /app/app.jar
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      WAHA_API_URL: http://waha:3000
+      WAHA_SESSION: default
+      WHATSAPP_PROVIDER: waha
+      EMAIL_PROVIDER: "${EMAIL_PROVIDER:-noop}"
+      EMAIL_FROM: "${EMAIL_FROM:-nao-responda@studioessencia.com}"
+      MAIL_HOST: "${MAIL_HOST:-localhost}"
+      MAIL_PORT: "${MAIL_PORT:-587}"
+      SPRING_MAIL_PROPERTIES_MAIL_SMTP_AUTH: "${MAIL_SMTP_AUTH:-true}"
+      SPRING_MAIL_PROPERTIES_MAIL_SMTP_STARTTLS_ENABLE: "${MAIL_SMTP_STARTTLS:-true}"
+      JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=60 -XX:MaxRAM=300m"
+    secrets:
+      - rabbitmq_user
+      - rabbitmq_password
+      - waha_api_key
+      - source: mail_username
+        target: mail_username
+      - source: mail_password
+        target: mail_password
+    networks:
+      studio-network:
+        aliases: [studio-essencia-actions-service]
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == worker
+          - node.labels.role == app
+      restart_policy:
+        condition: on-failure
+      resources:
+        limits:
+          memory: 400M
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--dir", "/data"]
+    volumes:
+      - /data/redis:/data
+    networks:
+      studio-network:
+        aliases: [redis]
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == worker
+          - node.labels.role == rabbitmq
+      restart_policy:
+        condition: on-failure
+      resources:
+        limits:
+          memory: 256M
+
+  studio-essencia-front:
+    image: billhebertpdc/studio-essencia-front:latest
+    environment:
+      API_BASE_URL: "${API_BASE_URL:-http://localhost:8080}"
+    ports:
+      - target: 80
+        published: 80
+        protocol: tcp
+        mode: ingress
+    networks:
+      studio-network:
+        aliases: [studio-essencia-front]
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == worker
+          - node.labels.role == app
+      restart_policy:
+        condition: on-failure
+      resources:
+        limits:
+          memory: 256M
+
+  grafana:
+    image: grafana/grafana:11.6.11
+    user: "472:472"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export DASHBOARD_API_TOKEN="$$(cat /run/secrets/dashboard_api_token)"
+        export GF_SECURITY_ADMIN_PASSWORD="$$(cat /run/secrets/grafana_admin_password)"
+        exec /run.sh
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SERVER_ROOT_URL: "${GRAFANA_ROOT_URL:-http://localhost:3001/grafana/}"
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_INSTALL_PLUGINS: yesoreyeram-infinity-datasource:4.1.8
+      AWS_REGION: "${AWS_REGION:?AWS region obrigatoria}"
+      TZ: America/Sao_Paulo
+    ports:
+      - target: 3000
+        published: 3001
+        protocol: tcp
+        mode: ingress
+    secrets:
+      - grafana_admin_password
+      - dashboard_api_token
+    configs:
+      - source: grafana_ini
+        target: /etc/grafana/grafana.ini
+      - source: grafana_infinity_datasource
+        target: /etc/grafana/provisioning/datasources/studio-gold.yml
+      - source: grafana_dashboard_provider
+        target: /etc/grafana/provisioning/dashboards/provider.yml
+      - source: grafana_dashboard
+        target: /etc/grafana/provisioning/dashboards/studio-essencia-gold.json
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      studio-network: {}
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == worker
+          - node.labels.role == app
+      restart_policy:
+        condition: on-failure
+      resources:
+        limits:
+          memory: 512M
+
+configs:
+  rabbitmq_config:
+    external: true
+    name: rabbitmq_config_v1
+  grafana_ini:
+    external: true
+    name: grafana_ini_v1
+  grafana_infinity_datasource:
+    external: true
+    name: grafana_infinity_datasource_v1
+  grafana_dashboard_provider:
+    external: true
+    name: grafana_dashboard_provider_v1
+  grafana_dashboard:
+    external: true
+    name: grafana_dashboard_v1
+
+secrets:
+  mysql_root_password:
+    external: true
+    name: mysql_root_password_v1
+  mysql_user:
+    external: true
+    name: mysql_user_v1
+  mysql_password:
+    external: true
+    name: mysql_password_v1
+  jwt_secret:
+    external: true
+    name: jwt_secret_v1
+  rabbitmq_user:
+    external: true
+    name: rabbitmq_user_v1
+  rabbitmq_password:
+    external: true
+    name: rabbitmq_password_v1
+  mail_username:
+    external: true
+    name: mail_username_v1
+  mail_password:
+    external: true
+    name: mail_password_v1
+  waha_api_key:
+    external: true
+    name: waha_api_key_v1
+  waha_dashboard_password:
+    external: true
+    name: waha_dashboard_password_v1
+  dashboard_api_token:
+    external: true
+    name: dashboard_api_token_v1
+  grafana_admin_password:
+    external: true
+    name: grafana_admin_password_v1
+
+volumes:
+  grafana_data:
+  waha_instances:
+  backend_uploads:
+
+networks:
+  studio-network:
+    driver: overlay
+    attachable: true

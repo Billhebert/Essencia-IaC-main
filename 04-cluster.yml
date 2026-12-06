@@ -1,0 +1,560 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Studio Essencia - cluster alvo: tres managers, workers de aplicacao, MySQL, RabbitMQ e Redis, bucket S3 de comprovantes/imagens, em sub-redes privadas."
+
+Parameters:
+  NetworkStackName:
+    Type: String
+    Default: studio-network
+    MinLength: 1
+    MaxLength: 128
+    AllowedPattern: "^[a-zA-Z][-a-zA-Z0-9]*$"
+    Description: "Nome da stack criada com 01-network.yml."
+
+  GatewayStackName:
+    Type: String
+    Default: studio-gateway
+    MinLength: 1
+    MaxLength: 128
+    AllowedPattern: "^[a-zA-Z][-a-zA-Z0-9]*$"
+    Description: "Nome da stack criada com 02-gateway.yml. De onde vem o EIP importado."
+
+  ProjectName:
+    Type: String
+    Default: studio-essencia
+    MinLength: 3
+    MaxLength: 24
+    AllowedPattern: "^[a-z][a-z0-9-]*$"
+
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  KeyName:
+    Type: String
+    Default: ""
+    Description: "Opcional. Key Pair existente para SSH nos nos."
+
+  ManagerInstanceType:
+    Type: String
+    Default: t3.micro
+    Description: "Tipo dos tres managers. t3.micro e o menor viavel para o control plane do lab."
+
+  WorkerInstanceType:
+    Type: String
+    Default: t3.small
+    Description: "Tipo dos workers de aplicacao. t3.small e o minimo recomendado para backend/WAHA; use t3.medium se houver OOM."
+
+  DataInstanceType:
+    Type: String
+    Default: t3.medium
+    Description: "Tipo dos nos dedicados de MySQL, RabbitMQ e Redis. t3.medium mantem 2 vCPU e 4 GiB, necessario para hospedar o Redis junto com o RabbitMQ."
+
+  WorkerCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 2
+    Description: "Workers de aplicacao. N+7 instancias; N=2 resulta em 9 running no AWS Academy."
+
+  WorkerMaxSize:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 2
+    Description: "Limite do Auto Scaling Group. Mantenha 2 para nao passar de 9 instancias running."
+
+  RootVolumeSize:
+    Type: Number
+    Default: 20
+    MinValue: 8
+    MaxValue: 100
+    Description: "Disco raiz de cada no, em GiB. 8 funciona para managers/dados, mas nao acomoda a imagem do WAHA; 20 e o menor valor validado para os workers."
+
+  DataVolumeSize:
+    Type: Number
+    Default: 20
+    MinValue: 8
+    MaxValue: 200
+    Description: "Disco EBS de dados do MySQL, RabbitMQ e Redis, em GiB. 20 acomoda /data/mysql, /data/rabbitmq e /data/redis (AOF do cache)."
+
+  Manager1PrivateIp:
+    Type: String
+    Default: 10.20.11.10
+    AllowedPattern: "^(([0-9]{1,3}\\.){3}[0-9]{1,3})$"
+
+  Manager2PrivateIp:
+    Type: String
+    Default: 10.20.12.10
+    AllowedPattern: "^(([0-9]{1,3}\\.){3}[0-9]{1,3})$"
+
+  Manager3PrivateIp:
+    Type: String
+    Default: 10.20.13.10
+    AllowedPattern: "^(([0-9]{1,3}\\.){3}[0-9]{1,3})$"
+
+  MySqlPrivateIp:
+    Type: String
+    Default: 10.20.11.20
+    AllowedPattern: "^(([0-9]{1,3}\\.){3}[0-9]{1,3})$"
+
+  RabbitMqPrivateIp:
+    Type: String
+    Default: 10.20.12.20
+    AllowedPattern: "^(([0-9]{1,3}\\.){3}[0-9]{1,3})$"
+
+  AppRuntimeSecretArn:
+    Type: String
+    MaxLength: 256
+    Description: "ARN de um secret JSON externo. Veja README para todos os campos obrigatorios."
+    AllowedPattern: "^arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:.+$"
+
+  DataLakeStackName:
+    Type: String
+    Default: studio-datalake
+    Description: "Stack 03-datalake que publica o bucket Gold; deve existir antes do cluster para habilitar o acesso aos dados."
+
+  MySqlDataVolumeId:
+    Type: String
+    Default: ""
+    Description: "Opcional. Volume EBS existente para /data do MySQL na AZ-A. Vazio cria um novo volume."
+
+  RabbitMqDataVolumeId:
+    Type: String
+    Default: ""
+    Description: "Opcional. Volume EBS existente para /data do RabbitMQ na AZ-B. Vazio cria um novo volume."
+
+  ImageId:
+    Type: "AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>"
+    Default: "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
+
+Conditions:
+  HasKeyName: !Not
+    - !Equals
+      - !Ref KeyName
+      - ""
+
+  CreateMySqlDataVolume: !Equals
+    - !Ref MySqlDataVolumeId
+    - ""
+
+  UseExistingMySqlDataVolume: !Not
+    - Condition: CreateMySqlDataVolume
+
+  CreateRabbitMqDataVolume: !Equals
+    - !Ref RabbitMqDataVolumeId
+    - ""
+
+  UseExistingRabbitMqDataVolume: !Not
+    - Condition: CreateRabbitMqDataVolume
+
+Resources:
+  ComprovantesBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-${AWS::AccountId}-${AWS::Region}-comprovantes"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: false
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: false
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-comprovantes"
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  ComprovantesBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ComprovantesBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt ComprovantesBucket.Arn
+              - !Sub "${ComprovantesBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: PublicReadServiceImages
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource:
+              - !Sub "${ComprovantesBucket.Arn}/servicos/*"
+              - !Sub "${ComprovantesBucket.Arn}/usuarios/*"
+          - Sid: LabRoleApplicationBucketList
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole"
+            Action: s3:ListBucket
+            Resource: !GetAtt ComprovantesBucket.Arn
+            Condition:
+              StringEquals:
+                aws:PrincipalArn: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole"
+          - Sid: LabRoleApplicationObjectAccess
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole"
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource: !Sub "${ComprovantesBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                aws:PrincipalArn: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole"
+
+  NodeLaunchTemplate:
+    Type: "AWS::EC2::LaunchTemplate"
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        InstanceType: !Ref WorkerInstanceType
+        KeyName: !If
+          - HasKeyName
+          - !Ref KeyName
+          - !Ref "AWS::NoValue"
+        IamInstanceProfile:
+          Name: LabInstanceProfile
+        SecurityGroupIds:
+          - !ImportValue
+            Fn::Sub: "${NetworkStackName}-ClusterSecurityGroupId"
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 3
+          InstanceMetadataTags: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: !Ref RootVolumeSize
+              VolumeType: gp3
+              DeleteOnTermination: true
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              set -euo pipefail
+              mkdir -p /opt/studio
+              printf %s '${AppPayload}' | base64 -d | tar -xz -C /opt/studio
+              exec bash /opt/studio/cluster-bootstrap.sh \
+                '${Manager1PrivateIp}' '${Manager2PrivateIp}' '${Manager3PrivateIp}' \
+                '${PublicHost}' '${AWS::Region}' '${GoldBucketName}' \
+                '${AppRuntimeSecretArn}' '${ComprovantesBucket}' '${WorkerCount}'
+            - Manager1PrivateIp: !Ref Manager1PrivateIp
+              Manager2PrivateIp: !Ref Manager2PrivateIp
+              Manager3PrivateIp: !Ref Manager3PrivateIp
+              PublicHost: !ImportValue
+                Fn::Sub: "${GatewayStackName}-PublicIp"
+              GoldBucketName: !ImportValue
+                Fn::Sub: "${DataLakeStackName}-GoldBucketName"
+              AppRuntimeSecretArn: !Ref AppRuntimeSecretArn
+              AppPayload: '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'
+
+  Manager1:
+    Type: "AWS::EC2::Instance"
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NodeLaunchTemplate
+        Version: !GetAtt NodeLaunchTemplate.LatestVersionNumber
+      InstanceType: !Ref ManagerInstanceType
+      SubnetId: !ImportValue
+        Fn::Sub: "${NetworkStackName}-PrivateSubnet1Id"
+      PrivateIpAddress: !Ref Manager1PrivateIp
+      SecurityGroupIds:
+        - !ImportValue
+          Fn::Sub: "${NetworkStackName}-ClusterSecurityGroupId"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-manager-1"
+        - Key: Role
+          Value: manager-1
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  Manager2:
+    Type: "AWS::EC2::Instance"
+    DependsOn: Manager1
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NodeLaunchTemplate
+        Version: !GetAtt NodeLaunchTemplate.LatestVersionNumber
+      InstanceType: !Ref ManagerInstanceType
+      SubnetId: !ImportValue
+        Fn::Sub: "${NetworkStackName}-PrivateSubnet2Id"
+      PrivateIpAddress: !Ref Manager2PrivateIp
+      SecurityGroupIds:
+        - !ImportValue
+          Fn::Sub: "${NetworkStackName}-ClusterSecurityGroupId"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-manager-2"
+        - Key: Role
+          Value: manager-2
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  Manager3:
+    Type: "AWS::EC2::Instance"
+    DependsOn: Manager1
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NodeLaunchTemplate
+        Version: !GetAtt NodeLaunchTemplate.LatestVersionNumber
+      InstanceType: !Ref ManagerInstanceType
+      SubnetId: !ImportValue
+        Fn::Sub: "${NetworkStackName}-PrivateSubnet3Id"
+      PrivateIpAddress: !Ref Manager3PrivateIp
+      SecurityGroupIds:
+        - !ImportValue
+          Fn::Sub: "${NetworkStackName}-ClusterSecurityGroupId"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-manager-3"
+        - Key: Role
+          Value: manager-3
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  AppWorkerAutoScalingGroup:
+    Type: "AWS::AutoScaling::AutoScalingGroup"
+    DependsOn:
+      - Manager1
+      - Manager2
+      - Manager3
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NodeLaunchTemplate
+        Version: !GetAtt NodeLaunchTemplate.LatestVersionNumber
+      MinSize: 1
+      MaxSize: !Ref WorkerMaxSize
+      DesiredCapacity: !Ref WorkerCount
+      VPCZoneIdentifier:
+        - !ImportValue
+          Fn::Sub: "${NetworkStackName}-PrivateSubnet1Id"
+        - !ImportValue
+          Fn::Sub: "${NetworkStackName}-PrivateSubnet2Id"
+        - !ImportValue
+          Fn::Sub: "${NetworkStackName}-PrivateSubnet3Id"
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 900
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-app-worker"
+          PropagateAtLaunch: true
+        - Key: Role
+          Value: app
+          PropagateAtLaunch: true
+        - Key: Project
+          Value: !Ref ProjectName
+          PropagateAtLaunch: true
+        - Key: Environment
+          Value: !Ref Environment
+          PropagateAtLaunch: true
+
+  MySqlDataVolume:
+    Type: "AWS::EC2::Volume"
+    Condition: CreateMySqlDataVolume
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Size: !Ref DataVolumeSize
+      VolumeType: gp3
+      Encrypted: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-mysql-data"
+        - Key: Role
+          Value: mysql-data
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  RabbitMqDataVolume:
+    Type: "AWS::EC2::Volume"
+    Condition: CreateRabbitMqDataVolume
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Size: !Ref DataVolumeSize
+      VolumeType: gp3
+      Encrypted: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-rabbitmq-data"
+        - Key: Role
+          Value: rabbitmq-data
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  MySqlNode:
+    Type: "AWS::EC2::Instance"
+    DependsOn: Manager1
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NodeLaunchTemplate
+        Version: !GetAtt NodeLaunchTemplate.LatestVersionNumber
+      InstanceType: !Ref DataInstanceType
+      SubnetId: !ImportValue
+        Fn::Sub: "${NetworkStackName}-PrivateSubnet1Id"
+      PrivateIpAddress: !Ref MySqlPrivateIp
+      SecurityGroupIds:
+        - !ImportValue
+          Fn::Sub: "${NetworkStackName}-ClusterSecurityGroupId"
+        - !ImportValue
+          Fn::Sub: "${NetworkStackName}-DatabaseSecurityGroupId"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-mysql"
+        - Key: Role
+          Value: mysql
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  MySqlVolumeAttachment:
+    Type: "AWS::EC2::VolumeAttachment"
+    Condition: CreateMySqlDataVolume
+    Properties:
+      InstanceId: !Ref MySqlNode
+      VolumeId: !Ref MySqlDataVolume
+      Device: /dev/sdf
+
+  MySqlExistingVolumeAttachment:
+    Type: "AWS::EC2::VolumeAttachment"
+    Condition: UseExistingMySqlDataVolume
+    Properties:
+      InstanceId: !Ref MySqlNode
+      VolumeId: !Ref MySqlDataVolumeId
+      Device: /dev/sdf
+
+  RabbitMqNode:
+    Type: "AWS::EC2::Instance"
+    DependsOn: Manager1
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NodeLaunchTemplate
+        Version: !GetAtt NodeLaunchTemplate.LatestVersionNumber
+      InstanceType: !Ref DataInstanceType
+      SubnetId: !ImportValue
+        Fn::Sub: "${NetworkStackName}-PrivateSubnet2Id"
+      PrivateIpAddress: !Ref RabbitMqPrivateIp
+      SecurityGroupIds:
+        - !ImportValue
+          Fn::Sub: "${NetworkStackName}-ClusterSecurityGroupId"
+        - !ImportValue
+          Fn::Sub: "${NetworkStackName}-RabbitMqSecurityGroupId"
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-${Environment}-rabbitmq"
+        - Key: Role
+          Value: rabbitmq
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  RabbitMqVolumeAttachment:
+    Type: "AWS::EC2::VolumeAttachment"
+    Condition: CreateRabbitMqDataVolume
+    Properties:
+      InstanceId: !Ref RabbitMqNode
+      VolumeId: !Ref RabbitMqDataVolume
+      Device: /dev/sdf
+
+  RabbitMqExistingVolumeAttachment:
+    Type: "AWS::EC2::VolumeAttachment"
+    Condition: UseExistingRabbitMqDataVolume
+    Properties:
+      InstanceId: !Ref RabbitMqNode
+      VolumeId: !Ref RabbitMqDataVolumeId
+      Device: /dev/sdf
+
+Outputs:
+  Manager1InstanceId:
+    Description: "ID do manager 1"
+    Value: !Ref Manager1
+
+  Manager2InstanceId:
+    Description: "ID do manager 2"
+    Value: !Ref Manager2
+
+  Manager3InstanceId:
+    Description: "ID do manager 3"
+    Value: !Ref Manager3
+
+  Manager1PrivateIp:
+    Description: "IP privado do manager 1"
+    Value: !Ref Manager1PrivateIp
+
+  Manager2PrivateIp:
+    Description: "IP privado do manager 2"
+    Value: !Ref Manager2PrivateIp
+
+  Manager3PrivateIp:
+    Description: "IP privado do manager 3"
+    Value: !Ref Manager3PrivateIp
+
+  MySqlPrivateIp:
+    Description: "IP privado do MySQL"
+    Value: !Ref MySqlPrivateIp
+
+  RabbitMqPrivateIp:
+    Description: "IP privado do RabbitMQ"
+    Value: !Ref RabbitMqPrivateIp
+
+  MySqlVolumeId:
+    Description: "Volume EBS do MySQL (retido na exclusao da stack)"
+    Condition: CreateMySqlDataVolume
+    Value: !Ref MySqlDataVolume
+
+  RabbitMqVolumeId:
+    Description: "Volume EBS do RabbitMQ (retido na exclusao da stack)"
+    Condition: CreateRabbitMqDataVolume
+    Value: !Ref RabbitMqDataVolume
+
+  AppWorkerAutoScalingGroupName:
+    Description: "Auto Scaling Group dos workers de aplicacao"
+    Value: !Ref AppWorkerAutoScalingGroup
+
+  ComprovantesBucketName:
+    Description: "Bucket S3 de comprovantes privados e imagens com leitura publica"
+    Value: !Ref ComprovantesBucket
+
+  WorkerCount:
+    Description: "Quantidade desejada de workers de aplicacao"
+    Value: !Ref WorkerCount

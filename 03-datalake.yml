@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: "Studio Essencia - Data Lake S3 Bronze, Silver e Gold, com bucket privado de artefatos para as ETLs."
+Description: "Studio Essencia - stack 03 do Data Lake S3 Bronze, Silver e Gold, com bucket privado de artefatos para as ETLs."
 
 Parameters:
   ProjectName:
@@ -164,6 +164,37 @@ Resources:
             Condition:
               Bool:
                 aws:SecureTransport: "false"
+          - Sid: LabRoleGoldReadAccess
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole"
+            Action:
+              - s3:ListBucket
+            Resource: !GetAtt GoldBucket.Arn
+            Condition:
+              StringEquals:
+                aws:PrincipalArn: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole"
+          - Sid: LabRoleGoldObjectReadAccess
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole"
+            Action:
+              - s3:GetObject
+            Resource: !Sub "${GoldBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                aws:PrincipalArn: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/LabRole"
+
+  GoldBucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/${Environment}/gold-bucket"
+      Type: String
+      Value: !Ref GoldBucket
+      Description: "Nome do bucket Gold consumido pelo backend e pela dashboard."
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
 
   EtlArtifactsBucket:
     Type: AWS::S3::Bucket
@@ -249,6 +280,10 @@ Outputs:
     Value: !GetAtt GoldBucket.Arn
     Export:
       Name: !Sub "${AWS::StackName}-GoldBucketArn"
+
+  GoldBucketParameterName:
+    Description: "Nome do parametro SSM com o nome do bucket Gold."
+    Value: !Ref GoldBucketNameParameter
 
   EtlArtifactsBucketName:
     Description: "Bucket privado com pacotes Lambda e scripts do Glue."

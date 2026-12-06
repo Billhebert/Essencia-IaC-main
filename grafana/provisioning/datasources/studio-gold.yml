@@ -1,0 +1,19 @@
+apiVersion: 1
+
+datasources:
+  - name: Studio Essencia Gold
+    uid: studio-gold
+    type: yesoreyeram-infinity-datasource
+    access: proxy
+    url: http://studio-essencia-backend:8080
+    isDefault: true
+    editable: false
+    jsonData:
+      auth_method: apiKey
+      apiKeyKey: X-Dashboard-Token
+      apiKeyType: header
+      allowedHosts:
+        - studio-essencia-backend
+      timeoutInSeconds: 30
+    secureJsonData:
+      apiKeyValue: $DASHBOARD_API_TOKEN

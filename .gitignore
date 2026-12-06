@@ -3,3 +3,4 @@
 !.env.example
 Legado/*.pem
 Legado/studio-many-cloud.json
+opencode.json

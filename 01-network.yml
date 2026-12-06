@@ -57,7 +57,7 @@ Parameters:
   AllowedAdminCidr:
     Type: String
     AllowedPattern: "^(([0-9]{1,3}\\.){3}[0-9]{1,3})/([0-9]|[1-2][0-9]|3[0-2])$"
-    Description: "Seu IP publico em CIDR /32. Usado para SSH, RabbitMQ (15672) e WAHA (3000)."
+    Description: "Seu IP publico em CIDR /32. Usado para SSH, RabbitMQ (15672), WAHA (3000), Grafana (3001) e API administrativa."
 
 Resources:
   Vpc:
@@ -324,6 +324,11 @@ Resources:
           ToPort: 3000
           CidrIp: !Ref AllowedAdminCidr
           Description: "Painel do WAHA"
+        - IpProtocol: tcp
+          FromPort: 3001
+          ToPort: 3001
+          CidrIp: !Ref AllowedAdminCidr
+          Description: "Grafana restrito ao CIDR administrativo"
         - IpProtocol: icmp
           FromPort: -1
           ToPort: -1
@@ -371,6 +376,11 @@ Resources:
           ToPort: 3000
           SourceSecurityGroupId: !Ref GatewayAppSecurityGroup
           Description: "WAHA via Nginx"
+        - IpProtocol: tcp
+          FromPort: 3001
+          ToPort: 3001
+          SourceSecurityGroupId: !Ref GatewayAppSecurityGroup
+          Description: "Grafana via Nginx"
       SecurityGroupEgress:
         - IpProtocol: "-1"
           CidrIp: 0.0.0.0/0
